@@ -435,7 +435,7 @@ config_args() {
 refuse_compose() {
   local name=$1; shift
   local out
-  out=$(devcontainer_cli "$name" read-configuration --workspace-folder "$WORKSPACES/$name" "$@" 2>/dev/null) \
+  out=$(devcontainer_cli "$name" read-configuration --workspace-folder "$WORKSPACES/$name" --mount-workspace-git-root false "$@" 2>/dev/null) \
     || die "could not read $name's devcontainer.json (devcontainer read-configuration failed)"
   if jq -e '.configuration.dockerComposeFile // empty' <<< "$out" >/dev/null; then
     die "$name's devcontainer.json uses Docker Compose, which is not supported yet: its containers would run uncapped"
@@ -535,10 +535,16 @@ bring_up() {
   # lockfile into the checkout's .devcontainer/ (NixOS sibling §8). Only `up`
   # takes it; `read-configuration` refuses it.
   [ ${#cfg[@]} -eq 0 ] || cfg+=(--no-lockfile)
+  # --mount-workspace-git-root false: by default the CLI mounts the nearest
+  # git root. A workspace without its own .git (`new`) sits inside this
+  # install, itself a git checkout, so that root would be the whole install,
+  # .portable-codespaces/ secrets included. The wrapper refuses that mount;
+  # this keeps it from being asked for.
   local out result refusals="$STATE/$name/refusals"
   rm -f "$refusals"
   out=$(devcontainer_cli "$name" up \
           --workspace-folder "$WORKSPACES/$name" \
+          --mount-workspace-git-root false \
           --id-label "$LABEL=$name" \
           --mount "type=bind,source=$REFS,target=/workspaces/refs" \
           "${cfg[@]}" "$@") || {

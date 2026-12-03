@@ -67,6 +67,18 @@ A disposable DigitalOcean VM: x86_64, Ubuntu 26.04.1, docker.io 29.1.3, 2 vCPU,
 whole flow except the caps runs here. The caps can only be tested on a real
 host.
 
+Run there on 2026-12-04 (Docker 29.10.1, cgroupfs): `setup` (chattr works,
+the container is privileged), `new`, `down`, `up`, `rebuild`, `status`,
+`logs`, `shell`. No cgroup parent, as intended; OOM score 500 on every
+process, pids limit, only `127.0.0.1:<port>`, code-server read-only and
+immutable, our network. Found there:
+
+- `new` was refused for mounting the whole install: the CLI mounts the
+  nearest git root. Fixed with `--mount-workspace-git-root false`.
+- `up AnimMouse/Portable-Codespaces` is now refused, correctly: this repo's
+  own `.devcontainer/` uses docker-in-docker, which needs `--privileged`.
+  Test with `new` or another public repo.
+
 ## Next: arm64 (the Pi or an ARM VPS), then one production VPS
 
 Same steps on arm64, where the tools come from the arm64 downloads. On the

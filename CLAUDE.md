@@ -375,6 +375,7 @@ details.
 | `pgrep -f` matches itself | Check liveness with an HTTP probe of `/healthz`, never a process listing |
 | A subshell left of `\|\|` runs with `set -e` off | Each step gets its own `\|\| exit 1`, and the result is checked afterwards |
 | Anything in `install.sh` that waits for input hangs `up` | Non-interactive `ssh-keygen` (`-P ""`), stdin closed |
+| The devcontainer CLI mounts the nearest **git root**, not the workspace folder (`--mount-workspace-git-root` defaults to true) | A workspace without its own `.git` (`new`) would mount the whole install, a git checkout, secrets included. Pass `--mount-workspace-git-root false`; the wrapper refuses that mount anyway (found 2026-12-04) |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
 | The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts. Note it when an image disables it |
