@@ -6,7 +6,8 @@ Where things stand. CLAUDE.md is the design authority; this file is state.
 
 - **Design** (CLAUDE.md), agreed with the user 2026-11-08.
 - **Scaffold** (2026-11-19).
-- **Phase 1 code** (2026-11-19), host mode, **not yet run on a real host**:
+- **Phase 1** (2026-11-19), host mode, **verified on x86_64** (2026-12-04,
+  below), not yet on arm64:
   - `setup`: checks commands, architecture, Docker access, the cgroup driver
     (`systemd 2` required), the port range and the disk floor. It records
     pre-existing images, installs the manifest's tools (sha256-verified,
@@ -42,31 +43,28 @@ Where things stand. CLAUDE.md is the design authority; this file is state.
 - Config validation, port allocation, URL to name, `list`, `tunnel`, and the
   caps math.
 
-## Next: run Phase 1 on the Pi, then one production VPS per architecture
+## Verified on a real host (2026-12-04)
 
-On the Pi (Ubuntu 24.04 arm64):
+A disposable DigitalOcean VM: x86_64, Ubuntu 26.04.1, docker.io 29.1.3, 2 vCPU,
+4 GB. Measured, not inferred; the numbers are in CLAUDE.md §9.
 
-```bash
-git clone https://github.com/AnimMouse/Portable-Codespaces ~/portable-codespaces
-cd ~/portable-codespaces
-mkdir -p .portable-codespaces && cp config.example .portable-codespaces/config
-# set PORT_BASE=9101 there
-./codespace setup
-./codespace up AnimMouse/Portable-Codespaces    # a public repo
-./codespace status
-./codespace tunnel                               # then open the URL on the PC
-```
+- `setup` from nothing (Docker from apt), `up` of this repo in 1m37s.
+- The caps in the kernel's own files; every process in the slice at OOM
+  score 500, `docker exec` ones included; only `127.0.0.1:9001` listening,
+  and the public IP refused.
+- CPU cap and priority under load, memory cap with an OOM kill, reboot with
+  nothing autostarting and `up` restoring the caps.
+- Refusals through the real CLI: `--privileged`, `appPort`, the docker
+  socket, `--network=host`, compose. No container left behind by any.
+- `down`, `up`, `list`, `status`, `logs`, `shell`, `rm --repo`, `tunnel`, and
+  the editor's `/healthz` through `ssh -L`.
+- Fixed there: the wrapper's refusal reason was buried above the
+  devcontainer CLI's stack trace; `up` now repeats it as its last line.
 
-Things to watch, from CLAUDE.md §9 "still to verify":
+## Next: arm64 (the Pi or an ARM VPS), then one production VPS
 
-1. `set-property --runtime` on a slice that doesn't exist yet. If it fails,
-   `up` stops at "could not set the caps".
-2. `docker info` reporting `systemd 2`.
-3. `cat /proc/<code-server pid>/oom_score_adj` inside the container should
-   be 500.
-4. `cat /sys/fs/cgroup/portablecodespaces.slice/{cpu.max,memory.max,pids.max}`.
-5. A CPU load test inside a codespace while something else on the host is
-   busy: the other process should keep its share.
+Same steps on arm64, where the tools come from the arm64 downloads. On the
+Pi, check `cat /sys/fs/cgroup/cgroup.controllers` includes `memory` first.
 
 ## Then
 

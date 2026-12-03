@@ -242,8 +242,9 @@ Carried over from the NixOS sibling §8:
   - bind mounts from outside the install's `data/`, above all
     `/var/run/docker.sock`, which the docker-outside-of-docker feature
     mounts;
-  - published ports (`appPort`, `-p`, `-P`), which would listen on
-    `0.0.0.0`. Use code-server's `/proxy/<port>/` instead;
+  - published ports (`appPort`, `-p`, `-P`): `-p` and `-P` can listen on
+    `0.0.0.0`, and any fixed host port can collide with production's. Use
+    code-server's `/proxy/<port>/` instead;
   - flags that would override ours (`--cgroup-parent`, `--oom-score-adj`,
     `--pids-limit`, `--restart`);
   - any `docker run` that is not this codespace's main container, any
@@ -395,20 +396,33 @@ details.
   compose`, which the wrapper cannot cap, so compose configs are refused.
 - `read-configuration` rejects `--no-lockfile`. Only `up` takes it.
 
-**Still to verify on a real host, not trusted until tested:**
-- That `systemctl set-property --runtime` works on a slice that doesn't exist
-  yet, and that docker's containers then land in it with the limits applied.
-  `up` reads the limits back and checks `/proc/<pid>/cgroup`, so a failure
-  stops it rather than running uncapped.
-- That Ubuntu 24.04 and 26.04 `docker.io` report `systemd 2`.
-- That `--oom-score-adj` reaches processes started with `docker exec`
-  (code-server, lifecycle commands).
-- Whether disk-I/O weighting has any effect on each host's disks.
-- That `chattr +i` works on each host's filesystem. It fails in a container
-  without `CAP_LINUX_IMMUTABLE`, as in this dev container, and `setup` then
-  stops with a clear error.
-- That code-server's standalone build runs in the default image on both
-  architectures. It is glibc-only, so Alpine images will not work.
+**Verified on a real host (2026-12-04, DigitalOcean x86_64, Ubuntu 26.04.1,
+kernel 7.0, docker.io 29.1.3, 2 vCPU / 4 GB):**
+- `systemctl set-property --runtime` works on a slice that doesn't exist yet;
+  containers land in it and the kernel files (`cpu.max`, `memory.max`,
+  `memory.swap.max`, `pids.max`, `cpu.weight`) hold the caps.
+- Ubuntu 26.04 `docker.io` reports `systemd 2`.
+- `--oom-score-adj` reaches processes started with `docker exec`: code-server
+  and everything else in the slice showed 500.
+- CPU: alone, a codespace got 100.3% against a 100% cap; competing with two
+  host busy loops, it got ~21% and the host ~182% (weights 10 against 100).
+- Memory: an allocation past `MemoryMax` is OOM-killed inside the slice, with
+  no swap; the host kept 3.2 GB available.
+- `chattr +i` works on ext4. code-server runs in the default image (amd64).
+- After a reboot nothing of ours runs, the runtime properties are gone, and
+  `up` puts them back before the container starts.
+
+**Found there:**
+- Disk-I/O weight has no effect on DigitalOcean's virtio disk (scheduler
+  `none`), as expected; `io.weight` is set but not enforced.
+- An OOM inside the slice can kill a codespace's init, not only the process
+  that used the memory, when many small processes tie on the same OOM score.
+  The codespace stops; production is not touched. `up` brings it back.
+- The devcontainer CLI publishes `appPort` on `127.0.0.1`, not `0.0.0.0`. It
+  stays refused: a fixed host port can collide with production's.
+
+**Still to verify:** everything above on arm64 (the Pi, an ARM VPS), where
+code-server and Node come from the arm64 downloads.
 
 ### Phase 2 — Identity
 - Secrets scopes, token resolution, the credential helper.

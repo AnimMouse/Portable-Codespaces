@@ -111,6 +111,10 @@ if out=$(env -u CODESPACE_NAME "$W" "${BASE[@]}" img 2>&1); then fail "run witho
 [[ "$out" == *"outside \`codespace up\`"* ]] || fail "run without env: $out"
 pass=$((pass + 1))
 
+# A refusal is also recorded for `codespace up` to repeat.
+CODESPACE_REFUSALS="$T/refusals" refused "recorded refusal" "${BASE[@]}" --privileged img
+grep -q '^--privileged' "$T/refusals" || fail "refusal not recorded in CODESPACE_REFUSALS"
+
 # ALLOW_HOST_ACCESS=1 (the Pi) lets privileged through, never a published port.
 CODESPACE_ALLOW_HOST_ACCESS=1 allowed "privileged with ALLOW_HOST_ACCESS" "${BASE[@]}" --privileged img
 CODESPACE_ALLOW_HOST_ACCESS=1 refused "-p with ALLOW_HOST_ACCESS" "${BASE[@]}" -p 1:1 img

@@ -25,7 +25,13 @@ set -euo pipefail
 
 LABEL=portable-codespaces
 
-refuse() { echo "docker-wrapper: refused: $*" >&2; exit 1; }
+# The reason also goes to CODESPACE_REFUSALS, so `codespace up` can repeat it
+# after the devcontainer CLI's stack trace.
+refuse() {
+  echo "docker-wrapper: refused: $*" >&2
+  [ -z "${CODESPACE_REFUSALS:-}" ] || echo "$*" >> "$CODESPACE_REFUSALS"
+  exit 1
+}
 
 # The real docker, never this script again.
 real_docker() {

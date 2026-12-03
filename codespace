@@ -391,6 +391,7 @@ devcontainer_cli() {
   CODESPACE_ARCH=$(host_arch) \
   CODESPACE_ALLOW_HOST_ACCESS=$ALLOW_HOST_ACCESS \
   CODESPACE_DOCKER=$(command -v docker) \
+  CODESPACE_REFUSALS="$STATE/$name/refusals" \
     "$BIN/devcontainer" "$@" --docker-path "$WRAPPER"
 }
 
@@ -507,13 +508,18 @@ bring_up() {
   # lockfile into the checkout's .devcontainer/ (NixOS sibling §8). Only `up`
   # takes it; `read-configuration` refuses it.
   [ ${#cfg[@]} -eq 0 ] || cfg+=(--no-lockfile)
-  local out result
+  local out result refusals="$STATE/$name/refusals"
+  rm -f "$refusals"
   out=$(devcontainer_cli "$name" up \
           --workspace-folder "$WORKSPACES/$name" \
           --id-label "$LABEL=$name" \
           --mount "type=bind,source=$REFS,target=/workspaces/refs" \
-          "${cfg[@]}" "$@") \
-    || die "devcontainer up failed for $name"
+          "${cfg[@]}" "$@") || {
+    # The CLI buries the wrapper's reason under its own stack trace; repeat
+    # it last, where it is seen.
+    [ ! -s "$refusals" ] || die "$name was refused: $(tail -n 1 "$refusals")"
+    die "devcontainer up failed for $name"
+  }
   result=$(tail -n 1 <<< "$out")
   jq -e '.outcome == "success"' <<< "$result" >/dev/null \
     || die "devcontainer up did not succeed: $result"
