@@ -61,6 +61,12 @@ A disposable DigitalOcean VM: x86_64, Ubuntu 26.04.1, docker.io 29.1.3, 2 vCPU,
 - Fixed there: the wrapper's refusal reason was buried above the
   devcontainer CLI's stack trace; `up` now repeats it as its last line.
 
+## This repo's dev container
+
+`.devcontainer/` has docker-in-docker and sets `UNSAFE_NO_CAPS=1`, so the
+whole flow except the caps runs here. The caps can only be tested on a real
+host.
+
 ## Next: arm64 (the Pi or an ARM VPS), then one production VPS
 
 Same steps on arm64, where the tools come from the arm64 downloads. On the

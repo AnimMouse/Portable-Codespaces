@@ -204,9 +204,28 @@ check_platform() {
     || refuse "image $IMAGE is $arch, this host is $CODESPACE_ARCH (no emulation, CLAUDE.md §2)"
 }
 
+# UNSAFE_NO_CAPS (a dev container with no systemd, so no slice to join):
+# only --cgroup-parent is dropped, and only inside a container. `codespace`
+# checks the same; this is the second lock. The markers can be overridden for
+# tests/wrapper.sh only.
+no_cgroup_parent() {
+  [ "${CODESPACE_UNSAFE_NO_CAPS:-0}" = 1 ] || return 1
+  local m
+  for m in ${CODESPACE_TEST_CONTAINER_MARKERS:-/.dockerenv /run/.containerenv}; do
+    [ -e "$m" ] && return 0
+  done
+  refuse "CODESPACE_UNSAFE_NO_CAPS=1 outside a container"
+}
+
 wrap_run() {
-  local v
-  for v in CODESPACE_NAME CODESPACE_PORT CODESPACE_EDITOR_PORT CODESPACE_CGROUP_PARENT \
+  local v cgroup=()
+  if no_cgroup_parent; then
+    echo "docker-wrapper: UNSAFE_NO_CAPS: no --cgroup-parent, no CPU or memory caps" >&2
+  else
+    [ -n "${CODESPACE_CGROUP_PARENT:-}" ] || refuse "docker run outside \`codespace up\` (CODESPACE_CGROUP_PARENT is not set)"
+    cgroup=(--cgroup-parent "$CODESPACE_CGROUP_PARENT")
+  fi
+  for v in CODESPACE_NAME CODESPACE_PORT CODESPACE_EDITOR_PORT \
            CODESPACE_OOM_SCORE_ADJ CODESPACE_PIDS_MAX CODESPACE_NETWORK CODESPACE_RESTART \
            CODESPACE_EDITOR_DIR CODESPACE_DATA CODESPACE_ARCH; do
     [ -n "${!v:-}" ] || refuse "docker run outside \`codespace up\` ($v is not set)"
@@ -219,7 +238,7 @@ wrap_run() {
 
   exec "$DOCKER" run \
     --label "$LABEL=$CODESPACE_NAME" \
-    --cgroup-parent "$CODESPACE_CGROUP_PARENT" \
+    "${cgroup[@]}" \
     --oom-score-adj "$CODESPACE_OOM_SCORE_ADJ" \
     --pids-limit "$CODESPACE_PIDS_MAX" \
     --network "$CODESPACE_NETWORK" \

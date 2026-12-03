@@ -55,6 +55,13 @@
 # /proxy/<port>/ instead.
 #ALLOW_HOST_ACCESS=0
 
+# For developing Portable-Codespaces itself in a dev container, which has no
+# systemd and so no slice for the caps. 1 runs codespaces with no CPU or
+# memory cap (the OOM score, pids limit and everything else still apply). It
+# is refused unless this is a container, so a config copied to a real host
+# stops there. Never on a VPS or the Pi.
+#UNSAFE_NO_CAPS=0
+
 # --- Codespaces --------------------------------------------------------------
 # Image for repos with no devcontainer.json (multi-arch: amd64 and arm64).
 #DEFAULT_IMAGE=mcr.microsoft.com/devcontainers/base:ubuntu26.04

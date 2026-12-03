@@ -1,0 +1,27 @@
+{
+  "name": "portable-codespaces",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu26.04",
+  "remoteUser": "vscode",
+  "init": true,
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": false
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {},
+    "ghcr.io/devcontainers/features/node:1": {},
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {}
+  },
+  "mounts": [
+    "source=claude-${devcontainerId},target=/home/vscode/.claude,type=volume",
+    "source=persist-${devcontainerId},target=/workspaces/.persist,type=volume"
+  ],
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+    // No systemd in here, so no slice for the caps: lets `codespace` run
+    // uncapped in this container only (CLAUDE.md §5, UNSAFE_NO_CAPS).
+    "UNSAFE_NO_CAPS": "1"
+  },
+  // The first codespace's editor (PORT_BASE default).
+  "forwardPorts": [9001],
+  "postCreateCommand": "sudo chown -R $(id -u):$(id -g) ~/.claude /workspaces/.persist && sudo chown -R $(id -u):$(id -g) \"$(npm prefix -g)/lib/node_modules/@anthropic-ai\" && sudo apt-get update && sudo apt-get install -y shellcheck"
+}

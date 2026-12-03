@@ -61,6 +61,10 @@ warn() { echo "codespace: warning: $*" >&2; }
 note() { echo "==> $*" >&2; }
 
 # The header comment is the usage text, so the two cannot drift apart.
+# Docker and Podman leave these in every container; a VPS or the Pi has
+# neither.
+in_container() { [ -e /.dockerenv ] || [ -e /run/.containerenv ]; }
+
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-1}"; }
 
 load_config() {
@@ -80,6 +84,7 @@ load_config() {
   RETENTION_DAYS="${RETENTION_DAYS:-30}"
   AUTOSTART="${AUTOSTART:-0}"
   ALLOW_HOST_ACCESS="${ALLOW_HOST_ACCESS:-0}"
+  UNSAFE_NO_CAPS="${UNSAFE_NO_CAPS:-0}"
   DEFAULT_IMAGE="${DEFAULT_IMAGE:-mcr.microsoft.com/devcontainers/base:ubuntu26.04}"
 
   case "$MODE" in
@@ -96,6 +101,16 @@ load_config() {
     *) die "AUTOSTART must be 0 or 1, not '$AUTOSTART'" ;;
   esac
   case "$ALLOW_HOST_ACCESS" in 0|1) ;; *) die "ALLOW_HOST_ACCESS must be 0 or 1" ;; esac
+  case "$UNSAFE_NO_CAPS" in
+    0) ;;
+    # For developing Portable-Codespaces itself in a dev container, which has
+    # no systemd to hold the slice. Refused anywhere else, so a config copied
+    # to a real host stops there instead of running codespaces uncapped.
+    1) in_container \
+         || die "UNSAFE_NO_CAPS=1 is only for a dev container, and this is not one: remove it from the config (CLAUDE.md §5)"
+       warn "UNSAFE_NO_CAPS=1: codespaces run WITHOUT the CPU and memory caps (dev container only)" ;;
+    *) die "UNSAFE_NO_CAPS must be 0 or 1" ;;
+  esac
   local v
   for v in PORT_BASE PORT_COUNT CPU_WEIGHT PIDS_MAX DISK_FLOOR_GB DISK_FLOOR_PCT RETENTION_DAYS; do
     [[ "${!v}" =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'"
@@ -148,6 +163,7 @@ require_docker() {
 # anything else is refused rather than run uncapped.
 require_cgroup() {
   local info
+  if [ "$UNSAFE_NO_CAPS" = 1 ]; then return 0; fi
   info=$(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}')
   [ "$info" = "systemd 2" ] \
     || die "Docker reports cgroup driver/version '$info'; Portable-Codespaces needs 'systemd 2' to enforce its caps (CLAUDE.md §5)"
@@ -286,6 +302,7 @@ slice_properties() {
 # and re-applied here before any codespace container starts.
 apply_caps() {
   local props
+  if [ "$UNSAFE_NO_CAPS" = 1 ]; then return 0; fi
   mapfile -t props < <(slice_properties)
   note "capping $SLICE: ${props[*]}"
   sudo systemctl set-property --runtime "$SLICE" "${props[@]}" \
@@ -381,7 +398,8 @@ devcontainer_cli() {
   CODESPACE_NAME=$name \
   CODESPACE_PORT=$(sget "$name" port) \
   CODESPACE_EDITOR_PORT=$EDITOR_PORT \
-  CODESPACE_CGROUP_PARENT=$SLICE \
+  CODESPACE_CGROUP_PARENT=$([ "$UNSAFE_NO_CAPS" = 1 ] || echo "$SLICE") \
+  CODESPACE_UNSAFE_NO_CAPS=$UNSAFE_NO_CAPS \
   CODESPACE_OOM_SCORE_ADJ=$OOM_SCORE_ADJ \
   CODESPACE_PIDS_MAX=$PIDS_MAX \
   CODESPACE_NETWORK=$NETWORK \
@@ -440,12 +458,10 @@ preflight() {
 # from docker and from the kernel. One that is not is stopped, never left
 # running uncapped (CLAUDE.md §5).
 verify_container() {
-  local name=$1 cid=$2 inspect pid cg problems=()
+  local name=$1 cid=$2 inspect problems=()
   inspect=$(docker inspect "$cid")
   jq -e --arg l "$LABEL" --arg n "$name" '.[0].Config.Labels[$l] == $n' <<< "$inspect" >/dev/null \
     || problems+=("label $LABEL=$name missing")
-  jq -e --arg s "$SLICE" '.[0].HostConfig.CgroupParent == $s' <<< "$inspect" >/dev/null \
-    || problems+=("not in $SLICE")
   jq -e --argjson o "$OOM_SCORE_ADJ" '.[0].HostConfig.OomScoreAdj == $o' <<< "$inspect" >/dev/null \
     || problems+=("OomScoreAdj is not $OOM_SCORE_ADJ")
   jq -e '.[0].HostConfig.Privileged == false' <<< "$inspect" >/dev/null || [ "$ALLOW_HOST_ACCESS" = 1 ] \
@@ -456,6 +472,21 @@ verify_container() {
     | ($b | keys) == [$e]
       and ($b[$e] | all(.HostIp == "127.0.0.1" and .HostPort == $p))' <<< "$inspect" >/dev/null \
     || problems+=("published ports are not exactly 127.0.0.1:$(sget "$name" port)")
+  if [ "$UNSAFE_NO_CAPS" != 1 ]; then
+    verify_container_caps "$inspect"
+  fi
+  if [ ${#problems[@]} -gt 0 ]; then
+    docker stop "$cid" >/dev/null || true
+    die "stopped $name's container, which missed its caps: ${problems[*]}"
+  fi
+}
+
+# The slice and its limits, from docker and from the kernel. Appends to the
+# caller's problems array.
+verify_container_caps() {
+  local inspect=$1 pid cg
+  jq -e --arg s "$SLICE" '.[0].HostConfig.CgroupParent == $s' <<< "$inspect" >/dev/null \
+    || problems+=("not in $SLICE")
   pid=$(jq -r '.[0].State.Pid' <<< "$inspect")
   cg=$(cat "/proc/$pid/cgroup" 2>/dev/null || true)
   [[ "$cg" == *"/$SLICE/"* ]] || problems+=("kernel cgroup is '${cg#0::}', not under $SLICE")
@@ -468,10 +499,6 @@ verify_container() {
     || problems+=("kernel pids.max of $SLICE is '$(cat "$sys/pids.max" 2>/dev/null)', not $PIDS_MAX")
   [ "$(cut -d' ' -f1 "$sys/cpu.max" 2>/dev/null)" != max ] \
     || problems+=("kernel cpu.max of $SLICE is unlimited")
-  if [ ${#problems[@]} -gt 0 ]; then
-    docker stop "$cid" >/dev/null || true
-    die "stopped $name's container, which missed its caps: ${problems[*]}"
-  fi
 }
 
 # code-server from the read-only mount, as the container's user, in the
@@ -695,6 +722,10 @@ cmd_status() {
   echo "mode:      $MODE ($(host_arch))"
   echo "disk:      $((avail / 1024 / 1024 / 1024)) GiB free under $root, floor $((floor / 1024 / 1024 / 1024)) GiB"
   echo "ports:     127.0.0.1:$PORT_BASE-$((PORT_BASE + PORT_COUNT - 1))"
+  if [ "$UNSAFE_NO_CAPS" = 1 ]; then
+    echo "caps:      OFF (UNSAFE_NO_CAPS=1, dev container only)"
+    return 0
+  fi
   echo "caps:      wanted $(slice_properties | tr '\n' ' ')"
   local active; active=$(systemctl show "$SLICE" -p ActiveState --value 2>/dev/null || true)
   echo "slice:     $SLICE ${active:-unknown}: MemoryMax=$(systemctl show "$SLICE" -p MemoryMax --value 2>/dev/null) TasksMax=$(systemctl show "$SLICE" -p TasksMax --value 2>/dev/null) CPUQuotaPerSecUSec=$(systemctl show "$SLICE" -p CPUQuotaPerSecUSec --value 2>/dev/null)"
@@ -736,7 +767,7 @@ cmd_setup() {
   note "architecture: $arch"
   require_docker
   require_cgroup
-  note "docker: $(docker info --format '{{.ServerVersion}}'), cgroup driver systemd, cgroup v2"
+  note "docker: $(docker info --format '{{.ServerVersion}}, cgroup driver {{.CgroupDriver}}, cgroup v{{.CgroupVersion}}')"
   mkdir -p "$APPS" "$STATE" "$WORKSPACES" "$REFS"
 
   # Before we pull or build anything: uninstall and gc never remove an image
@@ -766,7 +797,11 @@ cmd_setup() {
     warn "already in use on this host, so skipped: ${busy[*]} (or move PORT_BASE)"
   fi
   note "ports: 127.0.0.1:$PORT_BASE-$((PORT_BASE + PORT_COUNT - 1))"
-  note "caps (applied by up): $(slice_properties | tr '\n' ' ')"
+  if [ "$UNSAFE_NO_CAPS" = 1 ]; then
+    note "caps: OFF (UNSAFE_NO_CAPS=1)"
+  else
+    note "caps (applied by up): $(slice_properties | tr '\n' ' ')"
+  fi
   note "setup done. Next: codespace up owner/repo"
 }
 

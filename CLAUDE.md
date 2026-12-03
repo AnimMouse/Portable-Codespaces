@@ -213,6 +213,13 @@ Carried over from the NixOS sibling §8:
   slice instead.
 - Docker must report the `systemd` cgroup driver on cgroup v2, or `setup` and
   `up` refuse to run. The cgroupfs driver is not supported.
+- **The one exception, `UNSAFE_NO_CAPS=1`**, is for developing this repo in
+  its own dev container (`.devcontainer/`, docker-in-docker, no systemd). It
+  skips the cgroup check, the slice and `--cgroup-parent`, and the slice part
+  of the container check; everything else (OOM score, pids limit, loopback
+  port, refusals) still applies. `codespace` refuses it unless `/.dockerenv`
+  or `/run/.containerenv` exists, and the wrapper checks again, so it cannot
+  take effect on a VPS or the Pi.
 - On the Pi, raise them in its config (for example `CPU_MAX=100%`,
   `MEM_MAX=75%`).
 - Disk-I/O weight is applied when the block device's scheduler honours it.

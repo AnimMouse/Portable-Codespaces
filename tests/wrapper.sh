@@ -119,6 +119,22 @@ grep -q '^--privileged' "$T/refusals" || fail "refusal not recorded in CODESPACE
 CODESPACE_ALLOW_HOST_ACCESS=1 allowed "privileged with ALLOW_HOST_ACCESS" "${BASE[@]}" --privileged img
 CODESPACE_ALLOW_HOST_ACCESS=1 refused "-p with ALLOW_HOST_ACCESS" "${BASE[@]}" -p 1:1 img
 
+# UNSAFE_NO_CAPS (dev container only): drops --cgroup-parent and nothing else,
+# and only where a container marker exists.
+touch "$T/dockerenv"
+out=$(CODESPACE_UNSAFE_NO_CAPS=1 CODESPACE_CGROUP_PARENT='' CODESPACE_TEST_CONTAINER_MARKERS="$T/dockerenv" \
+  "$W" "${BASE[@]}" img 2>&1) || fail "UNSAFE_NO_CAPS in a container: refused: $out"
+[[ "$out" != *"[--cgroup-parent]"* ]] || fail "UNSAFE_NO_CAPS: still has --cgroup-parent: $out"
+for want in "[--oom-score-adj] [500]" "[--pids-limit] [4096]" "[--publish] [127.0.0.1:9001:13370]"; do
+  [[ "$out" == *"$want"* ]] || fail "UNSAFE_NO_CAPS: missing $want in: $out"
+done
+pass=$((pass + 1))
+CODESPACE_UNSAFE_NO_CAPS=1 CODESPACE_TEST_CONTAINER_MARKERS="$T/nowhere" \
+  refused "UNSAFE_NO_CAPS outside a container" "${BASE[@]}" img
+CODESPACE_UNSAFE_NO_CAPS=1 CODESPACE_TEST_CONTAINER_MARKERS="$T/dockerenv" \
+  refused "UNSAFE_NO_CAPS still refuses --privileged" "${BASE[@]}" --privileged img
+CODESPACE_CGROUP_PARENT='' refused "no cgroup parent without UNSAFE_NO_CAPS" "${BASE[@]}" img
+
 passed "ps" ps -a
 passed "exec" exec -u vscode abc sh -c 'echo hi'
 passed "compose version" compose version --short
