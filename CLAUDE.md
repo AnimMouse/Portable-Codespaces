@@ -429,8 +429,20 @@ kernel 7.0, docker.io 29.1.3, 2 vCPU / 4 GB):**
 - The devcontainer CLI publishes `appPort` on `127.0.0.1`, not `0.0.0.0`. It
   stays refused: a fixed host port can collide with production's.
 
-**Still to verify:** everything above on arm64 (the Pi, an ARM VPS), where
-code-server and Node come from the arm64 downloads.
+**Verified on arm64 (2026-12-13, Oracle Ampere, Ubuntu 26.04.1, kernel 7.0,
+docker.io 29.1.3, 1 vCPU / 4 GB), the install copied with its `.git` as a
+real clone would be:** the same list as above, with the arm64 Node,
+devcontainer CLI and code-server. Two codespaces busy at once shared the 50%
+cap (50% measured); against a host busy loop a codespace got 10% and the
+host 91%. `new` no longer mounts the install (the git-root fix).
+
+**Found there:** an image with no arm64 build fails in `docker pull` itself
+(nothing is emulated), but the CLI retried and buried the reason. The
+wrapper now records it and `up` repeats it last. Ubuntu's `docker.io` has no
+buildx; the legacy builder works.
+
+**Still to verify:** the Pi (Ubuntu 24.04, its memory cgroup), and one
+production VPS.
 
 ### Phase 2 — Identity
 - Secrets scopes, token resolution, the credential helper.

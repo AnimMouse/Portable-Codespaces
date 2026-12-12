@@ -248,8 +248,24 @@ wrap_run() {
     "$@"
 }
 
+# A pull of an image with no build for this architecture fails in docker
+# itself (no emulation, CLAUDE.md §2), but the devcontainer CLI retries it and
+# buries the reason. Record it, as refuse() does, so `codespace up` can say it.
+wrap_pull() {
+  local err rc=0
+  err=$(mktemp)
+  "$DOCKER" pull "$@" 2>"$err" || rc=$?
+  cat "$err" >&2
+  if [ "$rc" -ne 0 ] && [ -n "${CODESPACE_REFUSALS:-}" ] && grep -q "no matching manifest" "$err"; then
+    echo "image ${*: -1} has no build for this host's architecture (${CODESPACE_ARCH:-unknown}); no emulation, CLAUDE.md §2" >> "$CODESPACE_REFUSALS"
+  fi
+  rm -f "$err"
+  return "$rc"
+}
+
 case "${1:-}" in
   run) shift; wrap_run "$@" ;;
+  pull) shift; wrap_pull "$@"; exit ;;
   create) refuse "docker create (the devcontainer CLI is expected to use run)" ;;
   container)
     case "${2:-}" in

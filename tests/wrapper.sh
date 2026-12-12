@@ -18,6 +18,9 @@ mkdir -p "$T/data/workspaces/demo" "$T/editor"
 cat > "$T/docker" <<'EOF'
 #!/bin/sh
 if [ "$1 $2" = "image inspect" ]; then echo "${STUB_ARCH:-amd64}"; exit 0; fi
+if [ "$1" = pull ] && [ -n "${STUB_PULL_FAIL:-}" ]; then
+  echo "Error response from daemon: no matching manifest for linux/arm64/v8 in the manifest list entries" >&2; exit 1
+fi
 printf 'DOCKER:'; for a in "$@"; do printf ' [%s]' "$a"; done; echo
 EOF
 chmod +x "$T/docker"
@@ -134,6 +137,16 @@ CODESPACE_UNSAFE_NO_CAPS=1 CODESPACE_TEST_CONTAINER_MARKERS="$T/nowhere" \
 CODESPACE_UNSAFE_NO_CAPS=1 CODESPACE_TEST_CONTAINER_MARKERS="$T/dockerenv" \
   refused "UNSAFE_NO_CAPS still refuses --privileged" "${BASE[@]}" --privileged img
 CODESPACE_CGROUP_PARENT='' refused "no cgroup parent without UNSAFE_NO_CAPS" "${BASE[@]}" img
+
+# A pull with no build for this architecture fails, and the reason is
+# recorded for `codespace up` to repeat.
+rm -f "$T/refusals"
+if CODESPACE_REFUSALS="$T/refusals" STUB_PULL_FAIL=1 "$W" pull amd64/alpine:3.20 >/dev/null 2>&1; then
+  fail "foreign-architecture pull: succeeded"
+fi
+grep -q 'amd64/alpine:3.20 has no build' "$T/refusals" || fail "foreign-architecture pull: not recorded"
+pass=$((pass + 1))
+passed "pull" pull alpine:3.20
 
 passed "ps" ps -a
 passed "exec" exec -u vscode abc sh -c 'echo hi'

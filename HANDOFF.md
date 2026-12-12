@@ -79,10 +79,21 @@ immutable, our network. Found there:
   own `.devcontainer/` uses docker-in-docker, which needs `--privileged`.
   Test with `new` or another public repo.
 
-## Next: arm64 (the Pi or an ARM VPS), then one production VPS
+## Verified on arm64 (2026-12-13)
 
-Same steps on arm64, where the tools come from the arm64 downloads. On the
-Pi, check `cat /sys/fs/cgroup/cgroup.controllers` includes `memory` first.
+A disposable Oracle Ampere VM: Ubuntu 26.04.1, docker.io 29.1.3, 1 vCPU, 4 GB,
+the install copied with its `.git`. The x86_64 run repeated: `setup` with the
+arm64 tools, `new` and `up octocat/Hello-World`, caps in the kernel files,
+OOM score 500 everywhere, loopback-only ports, CPU (combined cap and
+priority) and memory load tests, refusals, lifecycle, tunnel, reboot.
+Numbers in CLAUDE.md §9. Fixed there: a foreign-architecture image's reason
+is now repeated as `up`'s last line.
+
+## Next: the Pi, then one production VPS
+
+On the Pi (Ubuntu 24.04), check `cat /sys/fs/cgroup/cgroup.controllers`
+includes `memory` first. On production, keep the default caps and run the
+load tests inside them only (CLAUDE.md §10).
 
 ## Then
 
