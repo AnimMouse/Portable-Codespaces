@@ -98,6 +98,8 @@ load tests inside them only (CLAUDE.md §10).
 ## Then
 
 - Phase 2: secrets, PAT, credential helper, dotfiles, `ssh-auth`, `sync`.
-- Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`.
+- Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,
+  `backup`/`restore` (encrypted, for destroying a disposable VPS between
+  sessions).
 - `AUTOSTART=1`: needs the caps in place before Docker restarts anything at
   boot.

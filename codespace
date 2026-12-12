@@ -20,6 +20,8 @@
 #   codespace tunnel [name]              the ssh -L line for your PC
 #   codespace update                     move tools to the manifest's versions
 #   codespace gc                         remove codespaces idle past RETENTION_DAYS
+#   codespace backup <file>              archive the work, encrypted, to move off the host
+#   codespace restore <file>             bring a backup back into a fresh install
 #   codespace uninstall [--yes]          remove everything this created
 #
 # <repo> is owner/repo, github.com/owner/repo, or any git URL.
@@ -833,7 +835,7 @@ main() {
     status)  cmd_status "$@" ;;
     tunnel)  cmd_tunnel "$@" ;;
     sync|ssh-auth)                      not_yet "$cmd" 2 ;;
-    install-docker|update|gc|uninstall) not_yet "$cmd" 3 ;;
+    install-docker|update|gc|uninstall|backup|restore) not_yet "$cmd" 3 ;;
     *) echo "codespace: unknown command '$cmd'" >&2; usage ;;
   esac
 }

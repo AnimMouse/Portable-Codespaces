@@ -323,7 +323,7 @@ is not needed.
 
 ```
 codespace                    CLI (bash): setup install-docker up new list shell down rebuild rm
-                             logs status sync ssh-auth tunnel update gc uninstall
+                             logs status sync ssh-auth tunnel update gc backup restore uninstall
 lib/                         docker-wrapper, credential helper, in-container setup scripts
 tests/                       wrapper.sh: the wrapper's allow/refuse policy, no Docker needed
 manifest                     tool → version, url + sha256 for amd64 and arm64
@@ -454,6 +454,30 @@ production VPS.
 - `install-docker`, `gc`, `update`.
 - `uninstall`, which is dry-run by default and lists exactly what it would
   remove, then needs `--yes`.
+- `backup` and `restore`, so a disposable VPS can be destroyed between
+  sessions (a stopped droplet is still billed) and the work brought back on
+  a fresh one. Agreed with the user 2026-12-13:
+  - `backup <file>` stops the codespaces, then writes one compressed archive
+    of what cannot be rebuilt: `data/workspaces/` (uncommitted work and
+    stashes included), `data/refs/`, `data/state/` (ports, so bookmarks stay
+    valid), `.portable-codespaces/` and the named volumes carrying our label.
+  - Left out, because they are rebuilt: `apps/` and `bin/` (`setup`
+    downloads them again, verified), and containers and images (`up` builds
+    them from `devcontainer.json`), as in Codespaces, where only
+    `/workspaces` persists. What was `apt install`ed by hand in a container
+    is lost; it belongs in `devcontainer.json` or dotfiles.
+  - **The archive holds secrets, so it is always encrypted** (a passphrase,
+    never on the command line). A plain archive is never written.
+  - Nothing architecture-specific is saved, so an x86_64 backup restores
+    onto arm64.
+  - `restore <file>` into a fresh clone, then `setup` and `up <name>`.
+    Restore as the same uid, because the devcontainer CLI maps the container
+    user to it. Refuse to restore over existing codespaces.
+  - Moving it off the host is the user's tool (rclone); nothing here uploads
+    anything.
+  - In isolated mode, a full backup (dind stopped, the whole of
+    `data/docker/` archived) keeps the containers exactly as they were,
+    same architecture only. Decide when isolated mode is built.
 
 ---
 
