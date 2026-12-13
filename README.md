@@ -4,9 +4,10 @@ A GitHub Codespaces-like system for any Ubuntu VPS or Raspberry Pi. The whole
 install is one folder in `~`: clone it, run `codespace setup`, and open
 code-server editors in your browser through an SSH tunnel.
 
-> **Status: Phase 1 verified on x86_64 and arm64 (Ubuntu 26.04).** Host mode with
+> **Status: Phase 1 verified on x86_64 and arm64 (Ubuntu 26.04); Phase 2
+> (secrets, git push, dotfiles, ssh-auth) written, not yet run on a real host.** Host mode with
 > `setup`, `up`, `down`, `rm`, `list`, `shell`, `logs`, `status` and `tunnel`.
-> No secrets or dotfiles yet (Phase 2). See [HANDOFF.md](HANDOFF.md).
+> Plus `sync` and `ssh-auth`. See [HANDOFF.md](HANDOFF.md).
 
 This is the third sibling of
 [NixOS-Codespaces-VirtualBox](https://github.com/AnimMouse/NixOS-Codespaces-VirtualBox)

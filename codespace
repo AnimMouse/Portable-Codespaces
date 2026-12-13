@@ -103,6 +103,8 @@ load_config() {
     *) die "AUTOSTART must be 0 or 1, not '$AUTOSTART'" ;;
   esac
   case "$ALLOW_HOST_ACCESS" in 0|1) ;; *) die "ALLOW_HOST_ACCESS must be 0 or 1" ;; esac
+  # Written into a profile script inside every codespace.
+  [[ "${TIMEZONE:-}" =~ ^[A-Za-z0-9_+/-]*$ ]] || die "TIMEZONE must look like Asia/Manila, not '$TIMEZONE'"
   case "$UNSAFE_NO_CAPS" in
     0) ;;
     # For developing Portable-Codespaces itself in a dev container, which has
@@ -393,6 +395,203 @@ editor_healthy() { curl -fsS -m 3 "http://127.0.0.1:$1/healthz" >/dev/null 2>&1;
 
 # --- up --------------------------------------------------------------------------
 
+# --- Identity: secrets, git, dotfiles, ssh-auth (Phase 2) ---------------------
+
+# owner/repo from a git URL, for repos/<owner>/<repo>.secrets: the last two
+# path segments, with .git dropped. Empty for anything else, and for names
+# that are not plain path segments, since this becomes a file path.
+repo_key() {
+  local key
+  key=$(printf '%s' "$1" | sed -E 's#/+$##; s#\.git$##; s#^.*[/:]([^/:]+)/([^/:]+)$#\1/\2#')
+  [[ "$key" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$key" != *..* ]] && echo "$key"
+  return 0
+}
+
+# The repo a codespace belongs to: its source URL, or for a `new` one, the
+# origin of whatever was cloned or `git init`ed into it since.
+codespace_repo_key() {
+  local src; src=$(sget "$1" source)
+  # Only the workspace's own .git: git would otherwise walk up into this
+  # install's checkout and report its origin (the git-root gotcha, §8).
+  if [ "$src" = "(new)" ] && [ -e "$WORKSPACES/$1/.git" ]; then
+    src=$(git -C "$WORKSPACES/$1" remote get-url origin 2>/dev/null || true)
+  elif [ "$src" = "(new)" ]; then
+    src=""
+  fi
+  repo_key "$src"
+}
+
+# GitHub names are case-insensitive, so the file is too: a/B finds
+# repos/A/b.secrets.
+repo_secrets_file() {
+  local key=$1
+  [ -n "$key" ] && [ -d "$CONF_DIR/repos" ] || return 0
+  find "$CONF_DIR/repos" -mindepth 2 -maxdepth 2 -type f -ipath "$CONF_DIR/repos/$key.secrets" 2>/dev/null | head -n 1
+}
+
+# A KEY's value in a merged secrets file, or failure if the key is absent.
+secret_value() {
+  grep -q "^$1=" "$2" || return 1
+  sed -n "s/^$1=//p" "$2" | tail -n 1
+}
+
+# KEY=value lines, like Codespaces secrets, broadest first, later keys
+# winning (CLAUDE.md §3):
+#   secrets                        every codespace
+#   repos/<owner>/<repo>.secrets   every codespace of that repo
+#   <name>.secrets                 this codespace only
+# Then the GitHub token(s), each under the name it was given (the
+# Sprites-Codespaces table, adopted 2026-12-14):
+#   1. GH_TOKEN in the secrets       -> GH_TOKEN
+#   2. GITHUB_TOKEN in the secrets   -> GITHUB_TOKEN
+#   3. GH_TOKEN in this environment  -> GH_TOKEN
+#   4. GITHUB_TOKEN in this env      -> GITHUB_TOKEN
+#   5. `gh auth token` on this host  -> GITHUB_TOKEN
+# gh and the credential helper read GH_TOKEN first, so a lower step must
+# never place a GH_TOKEN over a higher GITHUB_TOKEN: the environment is used
+# only when the secrets set neither name, and gh only when nothing above did.
+# Prints which files and which names were used, never a value.
+stage_secrets() {
+  local name=$1 out=$2 key=${3:-} f used=""
+  local -a files=("$CONF_DIR/secrets")
+  f=$(repo_secrets_file "$key"); [ -z "$f" ] || files+=("$f")
+  files+=("$CONF_DIR/$name.secrets")
+  : > "$out"; chmod 600 "$out"
+  for f in "${files[@]}"; do
+    [ -r "$f" ] || continue
+    used="$used ${f#"$ROOT"/}"
+    case "$(stat -c %a "$f")" in
+      600|400) ;;
+      *) warn "$f is readable by others; chmod 600 it" ;;
+    esac
+    grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" >> "$out" || true
+  done
+  awk -F= '{ v[$1] = $0; if (!($1 in seen)) { seen[$1]; order[++n] = $1 } }
+           END { for (i = 1; i <= n; i++) print v[order[i]] }' "$out" > "$out.tmp"
+  mv "$out.tmp" "$out"; chmod 600 "$out"
+  note "secrets from:${used:- (none)}${key:+ (repo $key)}"
+
+  local s_gh s_github gh_tok="" from_gh="" from_github=""
+  s_gh=$(secret_value GH_TOKEN "$out" || true)
+  s_github=$(secret_value GITHUB_TOKEN "$out" || true)
+  grep -vE '^(GH_TOKEN|GITHUB_TOKEN)=' "$out" > "$out.tmp" || true
+  mv "$out.tmp" "$out"; chmod 600 "$out"
+  if [ -n "$s_gh" ] || [ -n "$s_github" ]; then
+    [ -z "$s_gh" ]     || { printf 'GH_TOKEN=%s\n' "$s_gh" >> "$out"; from_gh="the secrets"; }
+    [ -z "$s_github" ] || { printf 'GITHUB_TOKEN=%s\n' "$s_github" >> "$out"; from_github="the secrets"; }
+  elif [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+    [ -z "${GH_TOKEN:-}" ]     || { printf 'GH_TOKEN=%s\n' "$GH_TOKEN" >> "$out"; from_gh="the environment"; }
+    [ -z "${GITHUB_TOKEN:-}" ] || { printf 'GITHUB_TOKEN=%s\n' "$GITHUB_TOKEN" >> "$out"; from_github="the environment"; }
+  else
+    ! command -v gh >/dev/null || gh_tok=$(gh auth token 2>/dev/null || true)
+    [ -z "$gh_tok" ] || { printf 'GITHUB_TOKEN=%s\n' "$gh_tok" >> "$out"; from_github="this host's gh login"; }
+  fi
+  if [ -z "$from_gh$from_github" ]; then
+    note "no GitHub token (secrets, environment or gh): private repos and git push will not work inside"
+  elif [ -n "$from_gh" ]; then
+    note "GitHub token: GH_TOKEN from $from_gh${from_github:+ (GITHUB_TOKEN from $from_github is also set, but GH_TOKEN is the one git and gh use)}"
+  else
+    note "GitHub token: GITHUB_TOKEN from $from_github"
+  fi
+}
+
+# The token git should use on this host: what the codespace will use.
+staged_token() {
+  secret_value GH_TOKEN "$1" || secret_value GITHUB_TOKEN "$1" || true
+}
+
+# Secrets that reach the codespace. DOTFILES_TOKEN is stored but never
+# exported (CLAUDE.md §3): it is only for fetching the dotfiles, here.
+PRIVATE_SECRETS="DOTFILES_TOKEN"
+public_secrets() {
+  grep -vE "^(${PRIVATE_SECRETS// /|})=" "$1" || true
+}
+
+# export lines for ~/.codespace-secrets, single-quoted so that any value is
+# taken literally by sh, dash and bash alike.
+secrets_sh() {
+  public_secrets "$1" | awk '{
+    i = index($0, "="); k = substr($0, 1, i - 1); v = substr($0, i + 1)
+    gsub(/\x27/, "\x27\\\x27\x27", v)
+    printf "export %s=\x27%s\x27\n", k, v }'
+}
+
+# The devcontainer CLI's --secrets-file: a JSON object.
+secrets_json() {
+  public_secrets "$1" | jq -Rn '[inputs | capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v}] | add // {}'
+}
+
+# Everything container-setup needs, in a 0700 directory under the
+# codespace's state: secrets.json for `devcontainer up --secrets-file`, and
+# the files streamed into the container. Sets STAGE; removed on exit.
+STAGE=""
+stage_identity() {
+  local name=$1
+  STAGE=$(mktemp -d "$STATE/$name/stage.XXXXXX")
+  trap 'rm -rf "$STAGE"' EXIT
+  stage_secrets "$name" "$STAGE/merged" "$(codespace_repo_key "$name")"
+  secrets_json "$STAGE/merged" > "$STAGE/secrets.json"
+  mkdir -m 700 "$STAGE/in"
+  secrets_sh "$STAGE/merged" > "$STAGE/in/secrets.sh"
+  local signing=0
+  [ -s "$STATE/$name/ssh/signing.pub" ] && signing=1
+  {
+    printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\n' \
+      "${GIT_NAME:-}" "${GIT_EMAIL:-}" "${TIMEZONE:-}" "$signing"
+  } > "$STAGE/in/config.sh"
+  cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$STAGE/in/"
+}
+
+# Streams the staged files into the container as a tar on stdin, so no value
+# is ever in a command line, and runs container-setup as root.
+push_identity() {
+  local name=$1 cid=$2
+  tar -C "$STAGE/in" -cf - . | docker exec -i -u root "$cid" sh -c '
+    d=$(mktemp -d) && tar -C "$d" -xf - && sh "$d/container-setup" "$d" "$1"; rc=$?
+    rm -rf "$d"; exit $rc' sh "$(sget "$name" remote_user)" \
+    || die "could not set up secrets and git in $name"
+}
+
+# A git command on this host with the token offered to github.com only, for
+# the length of that one command: the token is in this process's
+# environment (readable only by this user), never in argv or a file.
+git_with_token() {
+  local token=$1; shift
+  if [ -z "$token" ]; then git "$@"; return; fi
+  # The helper's $1 and $CS_GIT_TOKEN are for git's shell, not this one.
+  # shellcheck disable=SC2016
+  CS_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0='' \
+    GIT_CONFIG_KEY_1=credential.https://github.com.helper \
+    GIT_CONFIG_VALUE_1='!f() { [ "$1" = get ] && echo username=x-access-token && echo "password=$CS_GIT_TOKEN"; }; f' \
+    git "$@"
+}
+
+# Dotfiles, as in Codespaces settings: fetched here, with DOTFILES_TOKEN,
+# else the codespace's token, because the clone inside the container runs
+# before any credential exists (CLAUDE.md §8). One snapshot per codespace,
+# never shared. Sets DOTFILES_ARGS, the devcontainer CLI arguments that
+# install it; not a subshell, so a failed fetch stops `up`.
+DOTFILES_ARGS=()
+fetch_dotfiles() {
+  local name=$1 merged=$2
+  DOTFILES_ARGS=()
+  [ -n "${DOTFILES_REPOSITORY:-}" ] || return 0
+  local dir="$DATA/dotfiles/$name" token url
+  token=$(secret_value DOTFILES_TOKEN "$merged" || staged_token "$merged")
+  if [ ! -d "$dir/.git" ]; then
+    url=$(repo_url "$DOTFILES_REPOSITORY")
+    note "fetching dotfiles from $url"
+    mkdir -p "$DATA/dotfiles"
+    git_with_token "$token" clone --quiet -- "$url" "$dir" >&2 \
+      || { rm -rf "$dir"; die "could not fetch the dotfiles from $url"; }
+  fi
+  DOTFILES_ARGS=(--mount "type=bind,source=$dir,target=/opt/codespace-dotfiles"
+                 --dotfiles-repository /opt/codespace-dotfiles)
+  [ -z "${DOTFILES_INSTALL_COMMAND:-}" ] \
+    || DOTFILES_ARGS+=(--dotfiles-install-command "$DOTFILES_INSTALL_COMMAND")
+}
+
 # devcontainer CLI with the wrapper as its docker. Every CODESPACE_* value
 # the wrapper reads is set here, for this one call.
 devcontainer_cli() {
@@ -542,14 +741,22 @@ bring_up() {
   # install, itself a git checkout, so that root would be the whole install,
   # .portable-codespaces/ secrets included. The wrapper refuses that mount;
   # this keeps it from being asked for.
+  stage_identity "$name"
+  fetch_dotfiles "$name" "$STAGE/merged"
+  mkdir -p "$(ssh_dir "$name")"; chmod 700 "$(ssh_dir "$name")"
   local out result refusals="$STATE/$name/refusals"
   rm -f "$refusals"
+  # --secrets-file reaches the lifecycle commands and the dotfiles install;
+  # push_identity covers every later shell (CLAUDE.md §8). The ssh mount is
+  # empty until `codespace ssh-auth` puts an agent's socket in it.
   out=$(devcontainer_cli "$name" up \
           --workspace-folder "$WORKSPACES/$name" \
           --mount-workspace-git-root false \
           --id-label "$LABEL=$name" \
           --mount "type=bind,source=$REFS,target=/workspaces/refs" \
-          "${cfg[@]}" "$@") || {
+          --mount "type=bind,source=$(ssh_dir "$name"),target=/opt/codespace-ssh" \
+          --secrets-file "$STAGE/secrets.json" \
+          "${DOTFILES_ARGS[@]}" "${cfg[@]}" "$@") || {
     # The CLI buries the wrapper's reason under its own stack trace; repeat
     # it last, where it is seen.
     [ ! -s "$refusals" ] || die "$name was refused: $(tail -n 1 "$refusals")"
@@ -561,6 +768,10 @@ bring_up() {
   sput "$name" remote_user "$(jq -r '.remoteUser' <<< "$result")"
   sput "$name" remote_folder "$(jq -r '.remoteWorkspaceFolder' <<< "$result")"
   verify_container "$name" "$(jq -r '.containerId' <<< "$result")"
+  push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
+  if [ -s "$(ssh_dir "$name")/signing.pub" ] && ! agent_alive "$name"; then
+    warn "commits in $name are signed, but its agent is gone: codespace ssh-auth $name before committing"
+  fi
   start_editor "$name"
   touch_used "$name"
   local port; port=$(sget "$name" port)
@@ -605,7 +816,13 @@ cmd_up() {
   if [ ! -d "$WORKSPACES/$name" ]; then
     note "cloning $url"
     mkdir -p "$WORKSPACES"
-    if ! git clone --quiet -- "$url" "$WORKSPACES/$name"; then
+    # With the token the codespace will get, so private repos clone; it is
+    # never written into the checkout's config.
+    local merged; merged=$(mktemp "$STATE/$name/clone.XXXXXX")
+    stage_secrets "$name" "$merged" "$(repo_key "$url")" 2>/dev/null
+    local token; token=$(staged_token "$merged")
+    rm -f "$merged"
+    if ! git_with_token "$token" clone --quiet -- "$url" "$WORKSPACES/$name"; then
       # Give the port back, but only for a codespace this call created.
       [ "$fresh" = 0 ] || rm -rf "${STATE:?}/$name"
       die "git clone failed"
@@ -667,7 +884,8 @@ cmd_rm() {
   elif [ -d "$WORKSPACES/$name" ]; then
     note "kept the checkout at $WORKSPACES/$name (--repo deletes it)"
   fi
-  rm -rf "${STATE:?}/$name"
+  stop_agent "$name"
+  rm -rf "${DATA:?}/dotfiles/$name" "${STATE:?}/$name"
 }
 
 cmd_list() {
@@ -813,6 +1031,98 @@ cmd_setup() {
   note "setup done. Next: codespace up owner/repo"
 }
 
+# The agent `ssh-auth` provides lives on this host; only its socket is
+# mounted into the codespace, at /opt/codespace-ssh, with the .pub that
+# signs commits next to it. The private key never enters a container.
+ssh_dir() { echo "$STATE/$1/ssh"; }
+
+# Stops whatever agent or relay ssh-auth started for this codespace.
+stop_agent() {
+  local dir; dir=$(ssh_dir "$1")
+  if [ -f "$dir/agent.pid" ]; then
+    kill "$(cat "$dir/agent.pid")" 2>/dev/null || true
+  fi
+  rm -f "$dir/agent.pid" "$dir/agent.sock"
+}
+
+agent_alive() { SSH_AUTH_SOCK="$(ssh_dir "$1")/agent.sock" ssh-add -l >/dev/null 2>&1; }
+
+# Two ways, chosen by what is at hand (the user's choice, 2026-12-14):
+#   forwarded  you connected with `ssh -A` and your PC's agent holds a key:
+#              socat relays it into the codespace, and the key never touches
+#              this server. It works while that SSH session is open.
+#   SSH_KEY    otherwise: a (passphrase-protected) key on this server is
+#              unlocked into an ssh-agent here; the decrypted key lives only
+#              in that agent's memory, until it is stopped or the host
+#              reboots.
+cmd_ssh_auth() {
+  [ $# -eq 1 ] || usage
+  local name=$1 cid dir pub
+  require_codespace "$name"
+  [ "$(container_status "$name")" = running ] || die "$name is not running: codespace up $name"
+  cid=$(container_of "$name")
+  docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -qw /opt/codespace-ssh \
+    || die "$name was created before ssh-auth existed: codespace rebuild $name (the checkout is kept)"
+  need_cmds ssh-add
+  dir=$(ssh_dir "$name")
+  mkdir -p "$dir"; chmod 700 "$dir"
+  stop_agent "$name"
+
+  if [ -n "${SSH_AUTH_SOCK:-}" ] && ssh-add -l >/dev/null 2>&1; then
+    need_cmds socat
+    # setsid, so the relay outlives this command but not a reboot. It keeps
+    # listening after the SSH session ends; connections then fail until the
+    # next ssh-auth from a new `ssh -A` session.
+    setsid socat "UNIX-LISTEN:$dir/agent.sock,fork,mode=600" "UNIX-CONNECT:$SSH_AUTH_SOCK" \
+      </dev/null >/dev/null 2>&1 &
+    echo $! > "$dir/agent.pid"
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$dir/agent.sock" ] && break; sleep 0.2; done
+    # The key that signs: SSH_KEY's, when the agent holds it; else the
+    # agent's first.
+    pub=""
+    if [ -n "${SSH_KEY:-}" ] && [ -r "$SSH_KEY.pub" ]; then
+      ssh-add -L | grep -qF "$(cut -d' ' -f2 "$SSH_KEY.pub")" && pub=$(cat "$SSH_KEY.pub")
+    fi
+    [ -n "$pub" ] || pub=$(ssh-add -L | head -n 1)
+    note "relaying your forwarded agent into $name (works while this SSH session is open)"
+  else
+    [ -n "${SSH_KEY:-}" ] || die "no forwarded agent with a key (connect with ssh -A), and no SSH_KEY in the config"
+    [ -r "$SSH_KEY" ] && [ -r "$SSH_KEY.pub" ] || die "need both $SSH_KEY and $SSH_KEY.pub"
+    local out
+    out=$(ssh-agent -s -a "$dir/agent.sock") || die "could not start ssh-agent"
+    sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<< "$out" > "$dir/agent.pid"
+    # --foreground so ssh-add can read the passphrase from this terminal; the
+    # timeout so a forgotten prompt does not hold the key open forever.
+    if ! SSH_AUTH_SOCK="$dir/agent.sock" timeout --foreground 120 ssh-add "$SSH_KEY"; then
+      stop_agent "$name"
+      die "ssh-add failed"
+    fi
+    pub=$(cat "$SSH_KEY.pub")
+    note "unlocked $SSH_KEY into an agent for $name (until it reboots or codespace rm)"
+  fi
+  [ -n "$pub" ] || { stop_agent "$name"; die "the agent holds no key"; }
+  printf '%s\n' "$pub" > "$dir/signing.pub"
+  chmod 644 "$dir/signing.pub"
+  # Signing on, through this agent.
+  stage_identity "$name"
+  push_identity "$name" "$cid"
+  note "ssh and commit signing ready in $name"
+}
+
+# Secrets and config changed since `up`: write them into the running
+# codespace again. New terminals see them; the editor's own environment
+# keeps the old ones, except git's token, which the helper reads fresh.
+cmd_sync() {
+  [ $# -eq 1 ] || usage
+  local name=$1
+  require_codespace "$name"
+  [ "$(container_status "$name")" = running ] || die "$name is not running: codespace up $name"
+  stage_identity "$name"
+  push_identity "$name" "$(container_of "$name")"
+  note "synced secrets and config into $name (open a new terminal to see them)"
+}
+
 not_yet() { die "'$1' is not implemented yet (Phase $2, CLAUDE.md §9)"; }
 
 main() {
@@ -834,10 +1144,12 @@ main() {
     logs)    cmd_logs "$@" ;;
     status)  cmd_status "$@" ;;
     tunnel)  cmd_tunnel "$@" ;;
-    sync|ssh-auth)                      not_yet "$cmd" 2 ;;
+    sync)    cmd_sync "$@" ;;
+    ssh-auth) cmd_ssh_auth "$@" ;;
     install-docker|update|gc|uninstall|backup|restore) not_yet "$cmd" 3 ;;
     *) echo "codespace: unknown command '$cmd'" >&2; usage ;;
   esac
 }
 
-main "$@"
+# Sourced by tests/secrets.sh for its functions; run otherwise.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

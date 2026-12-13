@@ -1,0 +1,73 @@
+#!/bin/sh
+# container-setup — run as root inside a codespace by `codespace up` and
+# `codespace sync`, from a 0700 temporary directory the host streamed in:
+#
+#   container-setup <dir> <user>
+#
+#   <dir>/secrets.sh                 export lines, written to the user's
+#                                    ~/.codespace-secrets (0600)
+#   <dir>/config.sh                  GIT_NAME, GIT_EMAIL, TIMEZONE, SIGNING
+#   <dir>/git-credential-codespace   installed to /usr/local/bin
+#
+# POSIX sh, because the image may have no bash. Secret values are only ever
+# in files here, never in a command line (CLAUDE.md §8).
+
+set -eu
+
+dir=$1 user=$2
+
+home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6) || true
+[ -n "$home" ] || home=$(awk -F: -v u="$user" '$1 == u { print $6 }' /etc/passwd)
+[ -n "$home" ] && [ -d "$home" ] || { echo "container-setup: no home for $user" >&2; exit 1; }
+group=$(id -gn "$user")
+
+# shellcheck source=/dev/null
+. "$dir/config.sh"
+
+# --- Secrets ------------------------------------------------------------------
+# --secrets-file only reaches `up` and the lifecycle commands (CLAUDE.md §8),
+# so every later shell gets them from this file.
+install -m 0600 -o "$user" -g "$group" "$dir/secrets.sh" "$home/.codespace-secrets"
+
+# Login shells read /etc/profile.d; the editor's terminals are non-login
+# bash, which reads /etc/bash.bashrc instead, so that sources the same file.
+cat > /etc/profile.d/portable-codespaces.sh <<'EOF'
+# Portable-Codespaces: secrets and settings for every shell (written by
+# container-setup; rewritten by `codespace sync`).
+[ -r "$HOME/.codespace-secrets" ] && . "$HOME/.codespace-secrets"
+[ -d /opt/codespace-ssh ] && export SSH_AUTH_SOCK=/opt/codespace-ssh/agent.sock
+EOF
+if [ -n "${TIMEZONE:-}" ]; then
+  echo "export TZ='$TIMEZONE'" >> /etc/profile.d/portable-codespaces.sh
+fi
+chmod 0644 /etc/profile.d/portable-codespaces.sh
+if [ -f /etc/bash.bashrc ] && ! grep -q portable-codespaces /etc/bash.bashrc; then
+  printf '\n# Portable-Codespaces\n[ -r /etc/profile.d/portable-codespaces.sh ] && . /etc/profile.d/portable-codespaces.sh\n' \
+    >> /etc/bash.bashrc
+fi
+
+# --- git ------------------------------------------------------------------------
+if ! command -v git >/dev/null 2>&1; then
+  echo "container-setup: no git in this image; skipped the credential helper and identity" >&2
+  exit 0
+fi
+
+install -m 0755 "$dir/git-credential-codespace" /usr/local/bin/git-credential-codespace
+# Only for github.com: the token must never be offered to another host.
+git config --system --replace-all credential.https://github.com.helper codespace
+
+[ -z "${GIT_NAME:-}" ]  || git config --system user.name "$GIT_NAME"
+[ -z "${GIT_EMAIL:-}" ] || git config --system user.email "$GIT_EMAIL"
+
+# Commit signing through the agent `codespace ssh-auth` provides. The .pub
+# sits next to the agent's socket; the private key never enters here.
+if [ "${SIGNING:-0}" = 1 ]; then
+  git config --system gpg.format ssh
+  git config --system user.signingkey /opt/codespace-ssh/signing.pub
+  git config --system commit.gpgsign true
+  git config --system tag.gpgsign true
+else
+  for k in gpg.format user.signingkey commit.gpgsign tag.gpgsign; do
+    git config --system --unset-all "$k" 2>/dev/null || true
+  done
+fi

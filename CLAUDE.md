@@ -109,7 +109,8 @@ Carried over from the NixOS sibling §8:
 - The devcontainer CLI cannot publish ports, so **the docker wrapper adds
   `--publish 127.0.0.1:<port>:13370` itself** (decided in Phase 1). code-server
   listens on 13370 inside the container. `up` checks afterwards that this is
-  the container's only published port. No socat, no host-side process.
+  the container's only published port. No socat, no host-side process for
+  the editor (`ssh-auth`'s relay is the one host-side process, §3 below).
 
 ### GitHub auth: PAT and secrets files (the Sprites model)
 - Secrets come in three scopes, merged broadest first, with the narrower
@@ -117,20 +118,39 @@ Carried over from the NixOS sibling §8:
   1. `secrets`
   2. `repos/<owner>/<repo>.secrets`
   3. `<name>.secrets`
-- **One** token is resolved, first non-empty wins:
-  1. `GITHUB_TOKEN` in the secrets
-  2. `GH_TOKEN` in the secrets
-  3. `GITHUB_TOKEN` in the environment
-  4. `GH_TOKEN` in the environment
-  5. `gh auth token`
-- The winner is exported as both names, so git and `gh` always act as the same
-  identity.
-- A git credential helper that only reads `$GH_TOKEN` is set at system level
-  in the container.
+- GitHub tokens keep the name they were given (the Sprites-Codespaces table,
+  adopted by the user 2026-12-14, replacing "one token under both names"):
+  1. `GH_TOKEN` in the secrets → `GH_TOKEN`
+  2. `GITHUB_TOKEN` in the secrets → `GITHUB_TOKEN`
+  3. `GH_TOKEN` in the host's environment → `GH_TOKEN`
+  4. `GITHUB_TOKEN` in the host's environment → `GITHUB_TOKEN`
+  5. `gh auth token` on the host → `GITHUB_TOKEN`
+
+  git's helper and `gh` read `GH_TOKEN` first, so a lower step must never
+  place a `GH_TOKEN` over a higher `GITHUB_TOKEN`: the environment is used
+  only when the secrets set neither name, and `gh` only when nothing above
+  did. Empty counts as unset. `tests/secrets.sh` covers the table.
+- A git credential helper (`lib/git-credential-codespace`), set at system
+  level in the container for `https://github.com` only, gives git
+  `GH_TOKEN`, else `GITHUB_TOKEN`. It reads `~/.codespace-secrets` before the
+  environment, so a process started before a `sync` gets the new token.
 - `DOTFILES_TOKEN` is stored but never exported.
-- `SSH_KEY` is unlocked into an ssh-agent with `codespace ssh-auth`. The
-  decrypted key lives only in the agent's memory, and only the `.pub` is kept
-  on disk.
+- `codespace ssh-auth` gives a codespace an agent, for ssh and commit
+  signing (the user chose both ways, 2026-12-14):
+  - **forwarded**: with `ssh -A` and a key in the PC's agent, `socat` on the
+    host relays it. The key never touches the server; it works while that
+    session is open.
+  - **`SSH_KEY`**: otherwise, a key on the server is unlocked into an
+    `ssh-agent` on the host. The decrypted key lives only in its memory.
+
+  Either way only the agent's socket and the `.pub` are mounted into the
+  container (`/opt/codespace-ssh`), and the private key never enters it.
+  The socket works because the container user has the host user's uid
+  (§8). Commits are signed through the agent; after a host reboot, `up`
+  warns until `ssh-auth` runs again.
+- Private repos are cloned on the host with the codespace's token, offered
+  to github.com through `GIT_CONFIG_*` for that one command, never written
+  into the checkout.
 - The GitHub App broker from the NixOS sibling is not used.
 
 ### Two containment modes, chosen per host (`MODE` in the config)
@@ -325,7 +345,8 @@ is not needed.
 codespace                    CLI (bash): setup install-docker up new list shell down rebuild rm
                              logs status sync ssh-auth tunnel update gc backup restore uninstall
 lib/                         docker-wrapper, credential helper, in-container setup scripts
-tests/                       wrapper.sh: the wrapper's allow/refuse policy, no Docker needed
+tests/                       wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
+                             the token table); neither needs Docker
 manifest                     tool → version, url + sha256 for amd64 and arm64
 templates/devcontainer.json  default for repos without one (mcr devcontainers base:ubuntu, multi-arch)
 config.example
@@ -376,6 +397,7 @@ details.
 | A subshell left of `\|\|` runs with `set -e` off | Each step gets its own `\|\| exit 1`, and the result is checked afterwards |
 | Anything in `install.sh` that waits for input hangs `up` | Non-interactive `ssh-keygen` (`-P ""`), stdin closed |
 | The devcontainer CLI mounts the nearest **git root**, not the workspace folder (`--mount-workspace-git-root` defaults to true) | A workspace without its own `.git` (`new`) would mount the whole install, a git checkout, secrets included. Pass `--mount-workspace-git-root false`; the wrapper refuses that mount anyway (found 2026-12-04) |
+| `git -C <dir>` in a folder without its own `.git` answers for the nearest repo above it, here the install | Check for `<dir>/.git` first: a `new` codespace otherwise took the install's origin, and its repo-scoped secrets (found 2026-12-14) |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
 | The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts. Note it when an image disables it |
@@ -449,6 +471,17 @@ production VPS.
 - Dotfiles with `DOTFILES_TOKEN`, `ssh-auth` and signing.
 - `sync`, to push changed secrets or config into existing codespaces.
 
+**Written 2026-12-14, run in the dev container (no caps, dummy tokens):**
+three scopes merged; the token in login and non-login shells; the helper
+answers for github.com only; `DOTFILES_TOKEN` kept out; no value in any
+process's argv on the host or in the container; identity and `TZ`; dotfiles
+installed at create with the secrets; `ssh-auth` in both modes, with signed
+commits; `rm` stops the agent. `tests/secrets.sh` covers merging, the token
+table and quoting.
+
+**Still to verify:** a private clone and a `git push` with a real PAT, and
+forwarding from Windows OpenSSH over a real `ssh -A`.
+
 ### Phase 3 — Isolation and cleanup
 - Isolated mode (dind, same-path mounts, `DOCKER_HOST`).
 - `install-docker`, `gc`, `update`.
@@ -483,8 +516,8 @@ production VPS.
 
 ## 10. Working agreements
 
-- Run `shellcheck -x codespace lib/* tests/*.sh` and `tests/wrapper.sh`
-  before every commit. Both must come out clean. A change to what the wrapper
+- Run `shellcheck -x codespace lib/* tests/*.sh`, `tests/wrapper.sh` and
+  `tests/secrets.sh` before every commit. All must come out clean. A change to what the wrapper
   allows or refuses gets a case in `tests/wrapper.sh`.
 - **Test against real hosts**, as the siblings do. This container cannot run
   the system. Say what was verified where, and never claim a cap works

@@ -70,11 +70,28 @@
 #GIT_NAME="Anim Mouse"
 #GIT_EMAIL=you@example.com
 
-# Dotfiles, as in Codespaces settings (Phase 2).
+# Dotfiles, as in Codespaces settings: fetched on this host (with
+# DOTFILES_TOKEN from the secrets, else the GitHub token) into one snapshot
+# per codespace, then installed by the devcontainer CLI at create.
 #DOTFILES_REPOSITORY=AnimMouse/dotfiles-codespaces
 #DOTFILES_INSTALL_COMMAND=install.sh
 
-# An SSH key for `codespace ssh-auth`; a passphrase is fine (Phase 2).
+# `codespace ssh-auth <name>`: ssh and commit signing inside a codespace.
+# Connect with `ssh -A` and your PC's agent is relayed in (needs socat; the
+# key never touches this server). Without a forwarded agent, this key on the
+# server is unlocked into an agent here instead; a passphrase is fine. When
+# both are there, SSH_KEY's .pub picks which forwarded key signs.
 #SSH_KEY=$HOME/.ssh/id_ed25519
 
 #TIMEZONE=Asia/Manila
+
+# --- Secrets -------------------------------------------------------------------
+# Not here: KEY=value lines in files next to this one (chmod 600), merged
+# broadest first, later keys winning, as Codespaces secrets:
+#   secrets                        every codespace
+#   repos/<owner>/<repo>.secrets   every codespace of that repo
+#   <name>.secrets                 one codespace
+# GH_TOKEN or GITHUB_TOKEN there is what git and gh use inside (a PAT);
+# without one, this host's environment, then `gh auth token`, are tried.
+# DOTFILES_TOKEN is used only to fetch the dotfiles and never reaches a
+# codespace. `codespace sync <name>` pushes changes into a running one.

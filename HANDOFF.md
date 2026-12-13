@@ -95,9 +95,18 @@ On the Pi (Ubuntu 24.04), check `cat /sys/fs/cgroup/cgroup.controllers`
 includes `memory` first. On production, keep the default caps and run the
 load tests inside them only (CLAUDE.md §10).
 
+## Phase 2 (2026-12-14)
+
+Written and run in the dev container: secrets scopes, the token table,
+the credential helper, identity, dotfiles, `ssh-auth` (forwarded and
+`SSH_KEY`) with signing, `sync`. Details in CLAUDE.md §9. Codespaces made
+before Phase 2 need `codespace rebuild` for the `/opt/codespace-ssh` mount.
+
+Still to try on a real host with your own PAT: a private repo, `git push`,
+and `ssh -A` from Windows into `codespace ssh-auth`.
+
 ## Then
 
-- Phase 2: secrets, PAT, credential helper, dotfiles, `ssh-auth`, `sync`.
 - Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,
   `backup`/`restore` (encrypted, for destroying a disposable VPS between
   sessions).
