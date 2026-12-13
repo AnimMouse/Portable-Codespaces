@@ -33,22 +33,123 @@ work, without disturbing it:
 - Nothing global on the host's Docker is touched; everything created is
   labelled, and only labelled things are ever removed.
 - Editors listen on `127.0.0.1` only. Nothing starts at boot unless you ask.
-- `codespace uninstall` removes everything it created.
+- `codespace uninstall` will remove everything it created (Phase 3; by hand until then, below).
 
-## Setup
+## Getting started on a fresh VPS
 
-You need Docker (`codespace install-docker` can install it from apt, with a
-warning) and sudo. Everything else is downloaded into the folder, pinned and
-checksummed in [`manifest`](manifest).
+Ubuntu 24.04 or 26.04, x86_64 or arm64, with sudo. Everything besides the
+apt packages below is downloaded into the folder, pinned and checksummed in
+[`manifest`](manifest).
+
+### On the server
+
+1. Packages. `codespace install-docker` will do the Docker part, with a
+   warning, once it exists (Phase 3); until then:
+
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y docker.io git curl xz-utils jq iproute2 e2fsprogs socat
+   sudo usermod -aG docker $USER
+   exit    # and log in again, for the docker group
+   ```
+
+   On a host that already runs Docker, only the non-Docker packages.
+
+2. Check that the caps can be enforced:
+
+   ```bash
+   docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}'   # must say: systemd 2
+   cat /sys/fs/cgroup/cgroup.controllers                        # must include: cpu memory pids
+   ```
+
+   On a Raspberry Pi without `memory`, add `cgroup_enable=memory
+   cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot.
+
+3. Install:
+
+   ```bash
+   git clone https://github.com/AnimMouse/Portable-Codespaces ~/portable-codespaces
+   cd ~/portable-codespaces
+   mkdir -p .portable-codespaces && chmod 700 .portable-codespaces
+   cp config.example .portable-codespaces/config
+   ```
+
+4. Edit `.portable-codespaces/config`; every setting is explained there.
+   The usual ones:
+
+   ```bash
+   PORT_BASE=9001                  # give each host its own range, e.g. 9101 on the Pi
+   GIT_NAME="Your Name"
+   GIT_EMAIL=you@example.com
+   #DOTFILES_REPOSITORY=owner/dotfiles
+   #TIMEZONE=Asia/Manila
+   #CPU_MAX=50%                    # the defaults; raise them on a box of your own
+   #MEM_MAX=40%
+   ```
+
+5. Your GitHub PAT, for private repos, `git push` and `gh`, without it
+   landing in your shell history:
+
+   ```bash
+   ( umask 077; read -rsp 'PAT: ' t; echo; printf 'GH_TOKEN=%s\n' "$t" > .portable-codespaces/secrets )
+   ```
+
+   Other secrets go in the same file as `KEY=value` lines; per-repo and
+   per-codespace files are described at the end of `config.example`.
+
+6. Set up (one sudo prompt, to make code-server immutable), then start a
+   codespace (the first build takes a few minutes):
+
+   ```bash
+   ./codespace setup
+   ./codespace up owner/repo
+   ```
+
+### On your PC
+
+7. Open the tunnel; `./codespace tunnel` on the server prints the exact
+   line, or a `LocalForward` block for `~/.ssh/config`. `-A` forwards your
+   agent, for signing:
+
+   ```powershell
+   ssh -A -L 9001:127.0.0.1:9001 you@your-server
+   ```
+
+8. Open **http://localhost:9001/** in your browser.
+
+9. Optional: in that `ssh -A` session, give the codespace your agent, for
+   ssh and signed commits (your key never touches the server):
+
+   ```bash
+   cd ~/portable-codespaces && ./codespace ssh-auth <name>
+   ```
+
+### Day to day
+
+| | |
+|---|---|
+| `./codespace list` | codespaces, their ports and state |
+| `./codespace up <name>` | start one again (after a reboot too: nothing starts at boot) |
+| `./codespace down <name>` | stop it; the container is kept |
+| `./codespace sync <name>` | push changed secrets or config into it |
+| `./codespace shell <name>` | a terminal in it, from the server |
+| `./codespace status [name]` | caps, disk, usage, editor health |
+| `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout too |
+
+### Removing it, until `codespace uninstall` exists (Phase 3)
 
 ```bash
-git clone https://github.com/AnimMouse/Portable-Codespaces ~/portable-codespaces
 cd ~/portable-codespaces
-mkdir -p .portable-codespaces && cp config.example .portable-codespaces/config   # then edit
-./codespace setup
-./codespace up owner/repo
-./codespace tunnel          # prints the ssh -L line to run on your PC
+./codespace list                                   # then, for each:
+./codespace rm <name> --repo
+docker network rm portable-codespaces
+docker images | grep -E '^vsc-'                    # remove these with docker rmi
+sudo find apps/code-server -exec chattr -i {} +    # code-server is immutable
+cd ~ && rm -rf ~/portable-codespaces
 ```
+
+On a disposable VPS, a provider snapshot keeps your work between sessions
+until `backup` and `restore` exist (Phase 3).
 
 ## License
 
