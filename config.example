@@ -6,7 +6,8 @@
 # create labelled `portable-codespaces`. The choice for production.
 # isolated: our own Docker daemon (docker:dind) in one privileged container,
 # its data in data/docker/. Fully contained, but a codespace that escapes its
-# container reaches a privileged one. See CLAUDE.md §3.
+# container reaches a privileged one. Deferred until there is a use case for
+# it, so refused for now (CLAUDE.md §9).
 #MODE=host
 
 # --- Editor ports ----------------------------------------------------------

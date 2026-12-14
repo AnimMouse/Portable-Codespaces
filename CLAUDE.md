@@ -180,6 +180,10 @@ Carried over from the NixOS sibling §8:
 
 ### Two containment modes, chosen per host (`MODE` in the config)
 
+**Isolated mode is deferred** (the user, 2026-12-15) until there is a use
+case; see §9. The design below stays as the plan for it. Only host mode
+exists, and `MODE=isolated` is refused.
+
 | | **host** (default) | **isolated** |
 |---|---|---|
 | Docker daemon | the host's own | `docker:dind`, one privileged container started with plain `docker run` (no compose) |
@@ -523,8 +527,7 @@ refused as it should be), a path and a bad value; `.bak` kept; `.persist`
 survives `rebuild`, a failed rebuild, and `rm` followed by `up`; `rm --repo`
 removes the volumes.
 
-### Phase 3 — Isolation and cleanup
-- Isolated mode (dind, same-path mounts, `DOCKER_HOST`).
+### Phase 3 — Cleanup and disposable hosts
 - `install-docker`, `gc`, `update`.
 - `uninstall`, which is dry-run by default and lists exactly what it would
   remove, then needs `--yes`.
@@ -553,6 +556,21 @@ removes the volumes.
   - In isolated mode, a full backup (dind stopped, the whole of
     `data/docker/` archived) keeps the containers exactly as they were,
     same architecture only. Decide when isolated mode is built.
+
+### Deferred until there is a use case — isolated mode
+Agreed with the user 2026-12-15. Host mode covers what is done today:
+production must use it anyway (§3), a disposable VPS is cleaner to destroy
+than to uninstall from, and `backup` rebuilds containers from
+`devcontainer.json` rather than freezing them. Isolated mode would cost a
+privileged dind container, a nested daemon inside our slice, same-path
+mounts, a second path through `up`, the wrapper, `verify_container` and
+cleanup, and another round of testing on both architectures.
+
+The signal to build it: image builds. In host mode they run in the host's
+`dockerd`, outside the caps, so a heavy `devcontainer.json` build could
+compete with production for CPU and disk I/O. If that is seen, or many
+throwaway codespaces must leave no trace in a shared Docker, build it from
+the design in §3 (dind, same-path mounts, `DOCKER_HOST`).
 
 ---
 

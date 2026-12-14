@@ -93,7 +93,7 @@ load_config() {
 
   case "$MODE" in
     host) ;;
-    isolated) die "MODE=isolated is not implemented yet (Phase 3, CLAUDE.md §9)" ;;
+    isolated) die "MODE=isolated is deferred until there is a use case for it (CLAUDE.md §9); use MODE=host" ;;
     *) die "MODE must be host or isolated, not '$MODE'" ;;
   esac
   case "$AUTOSTART" in

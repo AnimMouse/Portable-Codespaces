@@ -138,8 +138,8 @@ waiting on the full log.
 
 ## Then
 
-- Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,
-  `backup`/`restore` (encrypted, for destroying a disposable VPS between
-  sessions).
+- Phase 3: `install-docker`, `gc`, `update`, `uninstall`, `backup`/`restore`
+  (encrypted, for destroying a disposable VPS between sessions).
+- Isolated mode: deferred until there is a use case (CLAUDE.md §9).
 - `AUTOSTART=1`: needs the caps in place before Docker restarts anything at
   boot.
