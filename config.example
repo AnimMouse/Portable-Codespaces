@@ -63,7 +63,8 @@
 #UNSAFE_NO_CAPS=0
 
 # --- Codespaces --------------------------------------------------------------
-# Image for repos with no devcontainer.json (multi-arch: amd64 and arm64).
+# The image for `--config plain` (multi-arch: amd64 and arm64). Repos with
+# no devcontainer.json get templates/devcontainer.json instead.
 #DEFAULT_IMAGE=mcr.microsoft.com/devcontainers/base:ubuntu26.04
 
 # Git identity inside codespaces.

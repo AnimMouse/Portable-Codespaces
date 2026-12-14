@@ -134,14 +134,41 @@ apt packages below is downloaded into the folder, pinned and checksummed in
 | `./codespace sync <name>` | push changed secrets or config into it |
 | `./codespace shell <name>` | a terminal in it, from the server |
 | `./codespace status [name]` | caps, disk, usage, editor health |
-| `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout too |
+| `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |
+
+### Choosing the devcontainer.json
+
+A repo's own `.devcontainer/devcontainer.json` is used when it has one; a
+repo without one gets [`templates/devcontainer.json`](templates/devcontainer.json):
+Ubuntu 26.04, `gh`, Node, Claude Code with its state on a volume, and
+`/workspaces/.persist`, a folder of the codespace's own outside the checkout
+that a rebuild keeps. `up`, `new` and `rebuild` take `--config` to pick
+another:
+
+| `--config` | Uses |
+|---|---|
+| `repo` | the repo's own config |
+| `template` | the template, even over the repo's own config |
+| `plain` | just `DEFAULT_IMAGE`, nothing else |
+| a path | any devcontainer.json on the server |
+| `auto` | forget an earlier choice |
+
+```bash
+./codespace up owner/repo --config template      # e.g. a repo whose config needs docker-in-docker
+./codespace rebuild repo --config plain
+```
+
+A choice sticks to the codespace. Anything but `repo` is copied to
+`data/state/<name>/devcontainer.json`: edit it, then `./codespace rebuild
+<name>`. Giving `--config` again rewrites it and keeps the old one as `.bak`.
+Every config, whichever you pick, still gets the caps and the refusals.
 
 ### Removing it, until `codespace uninstall` exists (Phase 3)
 
 ```bash
 cd ~/portable-codespaces
 ./codespace list                                   # then, for each:
-./codespace rm <name> --repo
+./codespace rm <name> --repo                       # also its volumes
 docker network rm portable-codespaces
 docker images | grep -E '^vsc-'                    # remove these with docker rmi
 sudo find apps/code-server -exec chattr -i {} +    # code-server is immutable

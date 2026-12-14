@@ -1,9 +1,14 @@
 {
-  // The default for a repo with no devcontainer.json of its own. `up` copies
-  // it to data/state/<name>/devcontainer.json and passes it with
-  // --override-config --no-lockfile, so nothing is written into the checkout.
-  // Plain Dev Container spec, so the copy also works as a repo's own
-  // .devcontainer/devcontainer.json in a real Codespace.
+  // The default for a repo with no devcontainer.json of its own, and what
+  // `codespace up <repo> --config template` uses for any repo. Copied to
+  // data/state/<name>/devcontainer.json on create and passed with
+  // --override-config --no-lockfile, so nothing is written into the
+  // checkout. That copy is yours to edit, then `codespace rebuild <name>`;
+  // `--config template` again replaces it with the current version of this
+  // file, keeping the old one as .bak. Ported from NixOS-Codespaces-VirtualBox.
+  //
+  // Everything here is plain Dev Container spec, so the copy also works as a
+  // repo's own .devcontainer/devcontainer.json in a real Codespace.
   "name": "@CODESPACE_NAME@",
 
   // Pinned, as in the NixOS sibling: the bare `:ubuntu` tag has moved under
@@ -11,14 +16,61 @@
   // which this project needs (CLAUDE.md §2).
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu26.04",
 
+  // The image's own user, stated rather than left to its metadata, because two
+  // paths below are written out for it: the Claude volume's mount target and
+  // CLAUDE_CONFIG_DIR, both /home/vscode/.claude. Neither can be derived from
+  // $HOME: ${containerEnv:HOME} works only in remoteEnv, which the editor,
+  // started with `docker exec`, never sees. Change the image to one with
+  // another user and change all three together.
   "remoteUser": "vscode",
 
-  // A real init as PID 1, so processes the editor and its terminals leave
-  // behind are reaped instead of piling up as zombies.
+  // A real init as PID 1, so the processes an editor and its terminals leave
+  // behind are reaped instead of piling up as zombies over a long session.
   "init": true,
 
   "features": {
-    // gh, for the GH_TOKEN resolved from the secrets (Phase 2).
-    "ghcr.io/devcontainers/features/github-cli:1": {}
-  }
+    // gh, for the GH_TOKEN or GITHUB_TOKEN from your secrets.
+    "ghcr.io/devcontainers/features/github-cli:1": {},
+
+    // Listed explicitly: claude-code only declares `installsAfter` on it, and
+    // without it falls back to installing Node 18 from NodeSource itself.
+    "ghcr.io/devcontainers/features/node:2": {},
+
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {}
+  },
+
+  // Claude Code's state (login, settings, sessions, memory) on a volume, so
+  // a rebuild keeps it.
+  //
+  // /workspaces/.persist: a directory of this codespace's own that a rebuild
+  // keeps, outside the checkout, so nothing in it can be committed, pushed or
+  // picked up by the repo's tooling. Notes, downloads, build output, a local
+  // database. A sibling of the checkout because that is where it survives in
+  // real Codespaces too, which keep all of /workspaces across a rebuild.
+  //
+  // ${devcontainerId} in both because Docker's volume namespace is flat and
+  // global: a fixed name would be one directory shared by every codespace
+  // made from this template. `codespace up` records them in data/volumes/,
+  // and `codespace rm --repo` removes them.
+  "mounts": [
+    "source=claude-${devcontainerId},target=/home/vscode/.claude,type=volume",
+    "source=persist-${devcontainerId},target=/workspaces/.persist,type=volume"
+  ],
+
+  // Claude Code keeps one file outside ~/.claude, ~/.claude.json, which a
+  // rebuild would lose. With CLAUDE_CONFIG_DIR set it lives inside that
+  // directory instead, on the volume. containerEnv, not remoteEnv: the
+  // editor is started with `docker exec`.
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
+  },
+
+  // Both chowns are required, in this order:
+  //  - Docker creates a volume's mount point root-owned when the path is not
+  //    in the image; without these, Claude Code cannot write its own
+  //    directory, nor you /workspaces/.persist.
+  //  - Features install as root, so Claude Code's npm package lands root-owned
+  //    and its self-update fails with "no write permission to npm prefix".
+  //    `npm prefix -g` because the path embeds the Node version.
+  "postCreateCommand": "sudo chown -R $(id -u):$(id -g) ~/.claude /workspaces/.persist && sudo chown -R $(id -u):$(id -g) \"$(npm prefix -g)/lib/node_modules/@anthropic-ai\""
 }

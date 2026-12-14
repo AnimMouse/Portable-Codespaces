@@ -64,6 +64,15 @@ Same as both siblings. If a repo has `.devcontainer/devcontainer.json` or
 generated outside the checkout and passed with `--override-config
 --no-lockfile`. **Never write into the checkout.**
 
+`--config repo|template|plain|auto|<path>` on `up`, `new` and `rebuild`
+(ported from the NixOS sibling, 2026-12-14) picks another one, even over a
+repo's own config. An explicit choice sticks to the codespace
+(`data/state/<name>/config_source`). Anything but `repo` is copied to
+`data/state/<name>/devcontainer.json`, which is the user's to edit; giving
+`--config` again rewrites it, keeping a `.bak`. The template is the NixOS
+sibling's: `gh`, Node, Claude Code with its state on a volume, and a
+`/workspaces/.persist` volume that a rebuild keeps.
+
 ### Scoop-style install: everything not from apt lives in the folder
 - Tools go in `apps/<tool>/<version>/`, with an `apps/<tool>/current` symlink
   and shims in `bin/`.
@@ -368,6 +377,7 @@ data/refs/                   mounted at /workspaces/refs in every container (Nix
 data/state/<name>/           port, mode, last-used, generated devcontainer.json, secrets inbox
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)
+data/volumes/<name>          the named volumes a codespace's devcontainer.json made (unlabelled)
 data/docker/                 isolated mode only: dind's data-root
 ```
 
@@ -392,6 +402,7 @@ details.
 | A shared, writable dotfiles copy is a cross-container hole | One snapshot per codespace |
 | `--mount` rejects `readonly` | The immutable bit (code-server), or a directory holding only what is needed |
 | Docker named volumes are global to the daemon | `${devcontainerId}` in volume names that hold state |
+| Volumes a devcontainer.json asks for are created by Docker from the CLI's `--mount`, **without our label** | `up` records them in `data/volumes/<name>`; `rm` keeps them (the same name finds them again, as `${devcontainerId}` comes from our id label), `rm --repo` removes those no container uses. `uninstall`, `gc` and `backup` read that record, not a label |
 | Only `/workspaces/<name>` is a mount | `/workspaces` stays root-owned. `rebuild`/`rm` list anything else under it before discarding |
 | `pgrep -f` matches itself | Check liveness with an HTTP probe of `/healthz`, never a process listing |
 | A subshell left of `\|\|` runs with `set -e` off | Each step gets its own `\|\| exit 1`, and the result is checked afterwards |
@@ -482,6 +493,15 @@ table and quoting.
 **Still to verify:** a private clone and a `git push` with a real PAT, and
 forwarding from Windows OpenSSH over a real `ssh -A`.
 
+### `--config` and the template (2026-12-14)
+
+Run in the dev container: the template brings up this repo despite its own
+docker-in-docker config; Claude Code, Node, `gh` and both volumes work; the
+choice sticks across `rebuild`; `plain`, `auto` (back to the repo's config,
+refused as it should be), a path and a bad value; `.bak` kept; `.persist`
+survives `rebuild`, a failed rebuild, and `rm` followed by `up`; `rm --repo`
+removes the volumes.
+
 ### Phase 3 — Isolation and cleanup
 - Isolated mode (dind, same-path mounts, `DOCKER_HOST`).
 - `install-docker`, `gc`, `update`.
@@ -493,7 +513,8 @@ forwarding from Windows OpenSSH over a real `ssh -A`.
   - `backup <file>` stops the codespaces, then writes one compressed archive
     of what cannot be rebuilt: `data/workspaces/` (uncommitted work and
     stashes included), `data/refs/`, `data/state/` (ports, so bookmarks stay
-    valid), `.portable-codespaces/` and the named volumes carrying our label.
+    valid), `.portable-codespaces/` and the named volumes recorded in
+    `data/volumes/` (they carry no label, §8).
   - Left out, because they are rebuilt: `apps/` and `bin/` (`setup`
     downloads them again, verified), and containers and images (`up` builds
     them from `devcontainer.json`), as in Codespaces, where only

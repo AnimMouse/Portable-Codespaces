@@ -105,6 +105,12 @@ before Phase 2 need `codespace rebuild` for the `/opt/codespace-ssh` mount.
 Still to try on a real host with your own PAT: a private repo, `git push`,
 and `ssh -A` from Windows into `codespace ssh-auth`.
 
+## `--config` and the template (2026-12-14)
+
+Ported from the NixOS sibling and run in the dev container (CLAUDE.md §9).
+To work on this repo itself in a codespace, which its own docker-in-docker
+config cannot: `codespace up AnimMouse/Portable-Codespaces --config template`.
+
 ## Then
 
 - Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,

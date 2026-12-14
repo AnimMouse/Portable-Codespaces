@@ -7,6 +7,8 @@
 #   codespace setup                      check this host, download pinned tools
 #   codespace install-docker             install docker.io from apt (warns first)
 #   codespace up <repo|name> [--name N]  create or start a codespace
+#                                        up, new and rebuild take --config
+#                                        repo|template|plain|auto|<path>
 #   codespace new <name>                 an empty workspace, no repo
 #   codespace list                       name, state, port
 #   codespace shell <name> [-- cmd]      a terminal in the workspace
@@ -614,22 +616,121 @@ devcontainer_cli() {
     "$BIN/devcontainer" "$@" --docker-path "$WRAPPER"
 }
 
-# The repo's own devcontainer.json, or a generated one outside the checkout
-# (never write into it, CLAUDE.md §3). Prints the override arguments, which
-# both `up` and `read-configuration` take.
-config_args() {
-  local name=$1 ws="$WORKSPACES/$1" gen="$STATE/$1/devcontainer.json"
-  if [ -f "$ws/.devcontainer/devcontainer.json" ] || [ -f "$ws/.devcontainer.json" ]; then
-    rm -f "$gen"
-    return 0
+# Which devcontainer.json a codespace uses (ported from the NixOS sibling's
+# choose_config). Sets CFG to the arguments for `up` and read-configuration:
+# empty for the repo's own config, else --override-config <generated file>.
+# Not a subshell, so a bad choice stops `up`.
+#
+#   repo      the repo's .devcontainer/devcontainer.json or .devcontainer.json
+#   template  templates/devcontainer.json: gh, Node, Claude Code, .persist
+#   plain     just DEFAULT_IMAGE, nothing else
+#   <path>    any devcontainer.json on this host
+#   auto      forget an earlier choice
+#
+# --config overrides even a repo's own config: --override-config replaces it
+# wholesale. An explicit choice is recorded and sticks to the codespace, and
+# rewrites the generated file every time it is given, so `--config template`
+# also picks up a newer template (the old copy kept as .bak). With no choice
+# on record: the repo's own config if it has one, else a generated file
+# already there (edits to it survive every plain `up` and `rebuild`), else
+# the template. Generated files live in data/state/<name>/, never the
+# checkout. Whatever is chosen still goes through the docker wrapper.
+CONFIG_CHOICE=""
+CFG=()
+choose_config() {
+  local name=$1 ws="$WORKSPACES/$1" choice=$CONFIG_CHOICE explicit=1 repo_cfg="" src=""
+  local override="$STATE/$1/devcontainer.json" record="$STATE/$1/config_source"
+  CFG=()
+
+  if [ -f "$ws/.devcontainer/devcontainer.json" ]; then repo_cfg="$ws/.devcontainer/devcontainer.json"
+  elif [ -f "$ws/.devcontainer.json" ]; then repo_cfg="$ws/.devcontainer.json"
   fi
-  if [ ! -f "$gen" ]; then
-    sed -e "s|@CODESPACE_NAME@|$name|" \
-        -e "s|\"image\": \"[^\"]*\"|\"image\": \"$DEFAULT_IMAGE\"|" \
-        "$ROOT/templates/devcontainer.json" > "$gen"
+
+  if [ "$choice" = auto ]; then
+    rm -f "$record"
+    choice=""
   fi
-  printf '%s\n' --override-config "$gen"
+  if [ -z "$choice" ]; then
+    explicit=0
+    choice=$(cat "$record" 2>/dev/null || true)
+  fi
+  if [ -z "$choice" ]; then
+    if [ -n "$repo_cfg" ]; then return 0; fi
+    if [ -f "$override" ]; then CFG=(--override-config "$override"); return 0; fi
+    choice=template
+  fi
+
+  case "$choice" in
+    repo)
+      [ -n "$repo_cfg" ] || die "--config repo, but $name has no devcontainer.json: try --config template or plain"
+      [ "$explicit" = 0 ] || echo repo > "$record"
+      note "using the repo's own ${repo_cfg#"$ws"/}"
+      return 0 ;;
+    template|plain|*/*|*.json) ;;
+    *) die "--config takes repo, template, plain, auto, or a path to a devcontainer.json (got '$choice')" ;;
+  esac
+
+  if [ "$explicit" = 1 ] || [ ! -f "$override" ]; then
+    # A path is resolved only here, when it is copied: the copy is what `up`
+    # uses after that, so moving the source must not stop the codespace.
+    case "$choice" in
+      template|plain) ;;
+      *) src=$(realpath -e "$choice" 2>/dev/null) || die "--config $choice: no such file"
+         choice=$src ;;
+    esac
+    local new
+    new=$(mktemp "$STATE/$name/config.XXXXXX")
+    case "$choice" in
+      template) sed "s|@CODESPACE_NAME@|$name|" "$ROOT/templates/devcontainer.json" > "$new" ;;
+      plain)    printf '{\n  "name": "%s",\n  "image": "%s"\n}\n' "$name" "$DEFAULT_IMAGE" > "$new" ;;
+      *)        cp "$choice" "$new" ;;
+    esac
+    if [ -f "$override" ] && ! cmp -s "$new" "$override"; then
+      mv "$override" "$override.bak"
+      note "kept the previous devcontainer.json as data/state/$name/devcontainer.json.bak"
+    fi
+    mv "$new" "$override"
+    chmod 644 "$override"
+    note "devcontainer.json from $choice: data/state/$name/devcontainer.json (yours to edit, then rebuild)"
+  fi
+  [ "$explicit" = 0 ] || echo "$choice" > "$record"
+  [ -z "$repo_cfg" ] || note "ignoring the repo's own ${repo_cfg#"$ws"/} for this codespace (--config repo to use it)"
+  CFG=(--override-config "$override")
 }
+
+# Named volumes a devcontainer.json asks for (the template's Claude and
+# .persist volumes) are created by Docker from the CLI's --mount, so they
+# carry no label of ours. Each codespace's are recorded in data/volumes/<name>
+# instead, outside its state so a plain `rm` that keeps them keeps the record,
+# and `rm --repo`, `uninstall` and `backup` can find them.
+VOLUMES="$DATA/volumes"
+record_volumes() {
+  local name=$1 cid=$2 v
+  mkdir -p "$VOLUMES"
+  touch "$VOLUMES/$name"
+  for v in $(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$cid"); do
+    grep -qxF "$v" "$VOLUMES/$name" || echo "$v" >> "$VOLUMES/$name"
+  done
+}
+
+# Removes a codespace's recorded volumes that no container, ours or not,
+# still uses.
+remove_volumes() {
+  local name=$1 v kept=()
+  [ -s "$VOLUMES/$name" ] || { rm -f "$VOLUMES/$name"; return 0; }
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    if [ -n "$(docker ps -aq --filter "volume=$v")" ]; then
+      kept+=("$v")
+    else
+      docker volume rm "$v" >/dev/null 2>&1 || true
+    fi
+  done < "$VOLUMES/$name"
+  rm -f "$VOLUMES/$name"
+  [ ${#kept[@]} -eq 0 ] || warn "kept volumes another container still uses: ${kept[*]}"
+  note "removed $name's volumes"
+}
+
 
 # Compose-based configs create their containers through compose, which the
 # wrapper cannot cap, so they are refused up front with a clear reason.
@@ -728,7 +829,8 @@ start_editor() {
 bring_up() {
   local name=$1; shift
   local -a cfg
-  mapfile -t cfg < <(config_args "$name")
+  choose_config "$name"
+  cfg=("${CFG[@]}")
   preflight
   refuse_compose "$name" "${cfg[@]}"
   note "starting $name (devcontainer up)"
@@ -769,6 +871,7 @@ bring_up() {
   sput "$name" remote_folder "$(jq -r '.remoteWorkspaceFolder' <<< "$result")"
   verify_container "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
+  record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
   if [ -s "$(ssh_dir "$name")/signing.pub" ] && ! agent_alive "$name"; then
     warn "commits in $name are signed, but its agent is gone: codespace ssh-auth $name before committing"
   fi
@@ -880,9 +983,14 @@ cmd_rm() {
       rm -rf "${WORKSPACES:?}/$name" \
         || die "could not delete every file in the checkout (some may be root-owned): sudo rm -rf $WORKSPACES/$name"
       note "deleted the checkout"
+      remove_volumes "$name"
     fi
   elif [ -d "$WORKSPACES/$name" ]; then
-    note "kept the checkout at $WORKSPACES/$name (--repo deletes it)"
+    # The volumes are named after the codespace's id label, so a later
+    # `up` of the same name finds its .persist and Claude state again.
+    local vols=""
+    [ ! -s "$VOLUMES/$name" ] || vols=" and its volumes"
+    note "kept the checkout at $WORKSPACES/$name$vols (--repo deletes them)"
   fi
   stop_agent "$name"
   rm -rf "${DATA:?}/dotfiles/$name" "${STATE:?}/$name"
@@ -1132,6 +1240,21 @@ main() {
     -h|--help|help) usage 0 ;;
   esac
   load_config
+  # --config for the commands that create containers, taken out here so that
+  # each command's own parsing never sees it.
+  case "$cmd" in
+    up|new|rebuild)
+      local -a rest=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --config) [ $# -ge 2 ] || die "--config needs a value: repo, template, plain, auto, or a path"
+                    CONFIG_CHOICE=$2; shift 2 ;;
+          --config=*) CONFIG_CHOICE=${1#--config=}; shift ;;
+          *) rest+=("$1"); shift ;;
+        esac
+      done
+      set -- "${rest[@]+"${rest[@]}"}" ;;
+  esac
   case "$cmd" in
     setup)   cmd_setup "$@" ;;
     up)      cmd_up "$@" ;;
