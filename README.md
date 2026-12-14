@@ -157,7 +157,7 @@ cd ~ && rm -rf /root/portable-codespaces
 
 | | |
 |---|---|
-| `./codespace list` | codespaces, their ports and state |
+| `./codespace list` (or `ls`) | codespaces, their ports and state; `failed` is a container whose setup (`postCreateCommand` and the like) failed, left running to debug with `shell` |
 | `./codespace up <name>` | start one again (after a reboot too: nothing starts at boot) |
 | `./codespace down <name>` | stop it; the container is kept |
 | `./codespace sync <name>` | push changed secrets or config into it |

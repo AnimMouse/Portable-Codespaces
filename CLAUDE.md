@@ -314,7 +314,10 @@ Carried over from the NixOS sibling §8:
   state, so it is not done.
 - Verified at the end of every `up`: the container is in the right cgroup and
   carries the label. A container that missed the wrapper is stopped and
-  reported, never left running uncapped.
+  reported, never left running uncapped. That includes a failed `up`: the
+  CLI starts the container before the lifecycle commands and leaves it
+  running when one fails, so it is checked then too, and one that passes is
+  left up for debugging, marked `failed` in `list` (found 2026-12-15).
 
 ### Hands off the host's Docker
 - **Never:**

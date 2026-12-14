@@ -127,6 +127,15 @@ warned about, the dotfiles clone has `safe.directory`, and a missing install
 command is warned about. All four reproduced and checked in the dev
 container.
 
+## Failed `up` and `ls` (2026-12-15)
+
+A `postCreateCommand` failure left the container running, unchecked and
+shown as `running`. It is now checked as after a good `up`, left up to
+debug, and shown as `failed` until a successful `up` or `rebuild`. `ls` is
+an alias of `list`. isak-platform's `post-create.sh` failed on the user's
+server with `env: 'node'` but passed in the dev container; cause unknown,
+waiting on the full log.
+
 ## Then
 
 - Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,

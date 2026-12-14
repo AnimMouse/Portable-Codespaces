@@ -10,7 +10,7 @@
 #                                        up, new and rebuild take --config
 #                                        repo|template|plain|auto|<path>
 #   codespace new <name>                 an empty workspace, no repo
-#   codespace list                       name, state, port
+#   codespace list (ls)                  name, state, port
 #   codespace shell <name> [-- cmd]      a terminal in the workspace
 #   codespace down <name>                stop it; the container is kept
 #   codespace rebuild <name>             recreate the container, same port
@@ -387,6 +387,12 @@ container_status() {
   local cid; cid=$(container_of "$1")
   [ -n "$cid" ] || { echo absent; return; }
   docker inspect --format '{{.State.Status}}' "$cid"
+}
+
+# For `list`: a container left running by a failed `up` says so.
+list_status() {
+  local st; st=$(container_status "$1")
+  if [ "$st" = running ] && [ -e "$STATE/$1/failed" ]; then echo failed; else echo "$st"; fi
 }
 
 touch_used() { sput "$1" last_used "$(date +%s)"; }
@@ -978,8 +984,19 @@ bring_up() {
     # The CLI buries the wrapper's reason under its own stack trace; repeat
     # it last, where it is seen.
     [ ! -s "$refusals" ] || die "$name was refused: $(tail -n 1 "$refusals")"
+    # The CLI starts the container before the lifecycle commands, and leaves
+    # it running when one fails. It still gets the full check (one that missed
+    # its caps is stopped, CLAUDE.md §5); one that passes is left up, marked,
+    # to debug with `codespace shell`.
+    local cid; cid=$(container_of "$name")
+    if [ -n "$cid" ] && [ "$(container_status "$name")" = running ]; then
+      verify_container "$name" "$cid"
+      sput "$name" failed "$(date +%s)"
+      die "devcontainer up failed for $name; its container is left running without an editor, to debug: codespace shell $name (or rebuild with --config template)"
+    fi
     die "devcontainer up failed for $name"
   }
+  rm -f "$STATE/$name/failed"
   result=$(tail -n 1 <<< "$out")
   jq -e '.outcome == "success"' <<< "$result" >/dev/null \
     || die "devcontainer up did not succeed: $result"
@@ -1119,7 +1136,7 @@ cmd_list() {
   for d in "$STATE"/*/; do
     [ -d "$d" ] || continue
     name=$(basename "$d")
-    printf '%-24s %-8s %-9s %s\n' "$name" "$(sget "$name" port)" "$(container_status "$name")" "$(sget "$name" source)"
+    printf '%-24s %-8s %-9s %s\n' "$name" "$(sget "$name" port)" "$(list_status "$name")" "$(sget "$name" source)"
   done
 }
 
@@ -1386,7 +1403,7 @@ main() {
     setup)   cmd_setup "$@" ;;
     up)      cmd_up "$@" ;;
     new)     cmd_new "$@" ;;
-    list)    cmd_list "$@" ;;
+    list|ls) cmd_list "$@" ;;
     shell)   cmd_shell "$@" ;;
     down)    cmd_down "$@" ;;
     rebuild) cmd_rebuild "$@" ;;
