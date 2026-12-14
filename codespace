@@ -12,7 +12,7 @@
 #   codespace new <name>                 an empty workspace, no repo
 #   codespace list (ls)                  name, state, port
 #   codespace shell <name> [-- cmd]      a terminal in the workspace
-#   codespace down <name>                stop it; the container is kept
+#   codespace down <name>|--all          stop it (or all); the container is kept
 #   codespace rebuild <name>             recreate the container, same port
 #   codespace rm <name> [--repo]         delete the container (and checkout)
 #   codespace logs <name>                editor log, when the page won't load
@@ -1176,6 +1176,19 @@ cmd_rebuild() {
 
 cmd_down() {
   [ $# -eq 1 ] || usage
+  # --all: every running codespace, e.g. before powering the host off, so each
+  # one is seen to stop (Docker would stop them the same way at shutdown).
+  if [ "$1" = --all ]; then
+    local d n stopped=0
+    for d in "$STATE"/*/; do
+      [ -d "$d" ] || continue
+      n=$(basename "$d")
+      [ "$(container_status "$n")" = running ] || continue
+      docker stop "$(container_of "$n")" >/dev/null && note "$n stopped" && stopped=$((stopped + 1))
+    done
+    [ "$stopped" -gt 0 ] || note "no codespace was running"
+    return 0
+  fi
   require_codespace "$1"
   local cid; cid=$(container_of "$1")
   [ -n "$cid" ] || { note "$1 has no container"; return 0; }
