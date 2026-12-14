@@ -10,7 +10,7 @@
 #                                        up, new and rebuild take --config
 #                                        repo|template|plain|auto|<path>
 #   codespace new <name>                 an empty workspace, no repo
-#   codespace list (ls)                  name, state, port
+#   codespace list (ls)                  name, port, state, idle days, URL
 #   codespace shell <name> [-- cmd]      a terminal in the workspace
 #   codespace down <name>|--all          stop it (or all); the container is kept
 #   codespace rebuild <name>             recreate the container, same port
@@ -401,9 +401,33 @@ container_status() {
 }
 
 # For `list`: a container left running by a failed `up` says so.
+# STATE and IDLE for `list`, in the NixOS sibling's words. IDLE is whole days
+# since the codespace was last used (up, shell or down, recorded by the CLI,
+# never read from Docker's timestamps, §5), and only for a stopped one: that
+# is what gc's retention counts. A running one is in use; an absent one has
+# no container to reclaim. `failed` is a container a failed up left running.
 list_status() {
-  local st; st=$(container_status "$1")
-  if [ "$st" = running ] && [ -e "$STATE/$1/failed" ]; then echo failed; else echo "$st"; fi
+  local st used
+  st=$(container_status "$1")
+  case "$st" in
+    running) if [ -e "$STATE/$1/failed" ]; then echo "failed -"; else echo "running -"; fi ;;
+    absent)  echo "absent -" ;;
+    *)
+      used=$(sget "$1" last_used); [ -n "$used" ] || used=$(sget "$1" created)
+      if [[ "$used" =~ ^[0-9]+$ ]]; then echo "stopped $(( ($(date +%s) - used) / 86400 ))d"
+      else echo "stopped ?"; fi ;;
+  esac
+}
+
+# The NAME column's width: the longest codespace name, or the header's own.
+name_width() {
+  local d n w=4
+  for d in "$STATE"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ "${#n}" -le "$w" ] || w=${#n}
+  done
+  echo "$w"
 }
 
 touch_used() { sput "$1" last_used "$(date +%s)"; }
@@ -1184,7 +1208,7 @@ cmd_down() {
       [ -d "$d" ] || continue
       n=$(basename "$d")
       [ "$(container_status "$n")" = running ] || continue
-      docker stop "$(container_of "$n")" >/dev/null && note "$n stopped" && stopped=$((stopped + 1))
+      docker stop "$(container_of "$n")" >/dev/null && touch_used "$n" && note "$n stopped" && stopped=$((stopped + 1))
     done
     [ "$stopped" -gt 0 ] || note "no codespace was running"
     return 0
@@ -1192,6 +1216,9 @@ cmd_down() {
   require_codespace "$1"
   local cid; cid=$(container_of "$1")
   [ -n "$cid" ] || { note "$1 has no container"; return 0; }
+  # The last use is when it stopped, not when it was started, or a codespace
+  # that ran for a week would look idle for a week the moment it stops.
+  [ "$(container_status "$1")" != running ] || touch_used "$1"
   docker stop "$cid" >/dev/null
   note "$1 stopped (codespace up $1 to start it again)"
 }
@@ -1232,13 +1259,19 @@ cmd_rm() {
   rm -rf "${DATA:?}/dotfiles/$name" "${STATE:?}/$name"
 }
 
+# As in the NixOS sibling: NAME PORT STATE IDLE URL. The URL is the PC side
+# of the tunnel (`codespace tunnel`); the source repo is in `status <name>`.
 cmd_list() {
-  local d name
-  printf '%-24s %-8s %-9s %s\n' NAME PORT STATE SOURCE
+  [ $# -eq 0 ] || usage
+  local d name port st idle w
+  w=$(name_width)
+  printf '%-*s %-6s %-8s %-6s %s\n' "$w" NAME PORT STATE IDLE URL
   for d in "$STATE"/*/; do
     [ -d "$d" ] || continue
     name=$(basename "$d")
-    printf '%-24s %-8s %-9s %s\n' "$name" "$(sget "$name" port)" "$(list_status "$name")" "$(sget "$name" source)"
+    port=$(sget "$name" port)
+    read -r st idle <<< "$(list_status "$name")"
+    printf '%-*s %-6s %-8s %-6s %s\n' "$w" "$name" "$port" "$st" "$idle" "http://localhost:$port/"
   done
 }
 

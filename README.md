@@ -161,7 +161,7 @@ cd ~ && rm -rf /root/portable-codespaces
 
 | | |
 |---|---|
-| `./codespace list` (or `ls`) | codespaces, their ports and state; `failed` is a container whose setup (`postCreateCommand` and the like) failed, left running to debug with `shell` |
+| `./codespace list` (or `ls`) | name, port, state, days idle and the editor's URL on your PC, as in the NixOS sibling. IDLE counts days since a stopped codespace was last used; `failed` is a container whose setup (`postCreateCommand` and the like) failed, left running to debug with `shell`. The repo it came from is in `status <name>` |
 | `./codespace up <name>` | start one again (after a reboot too: nothing starts at boot) |
 | `./codespace down <name>` | stop it; the container is kept |
 | `./codespace down --all` | stop every running codespace, e.g. before `sudo poweroff` (save your files first: whatever runs in a terminal is killed) |
