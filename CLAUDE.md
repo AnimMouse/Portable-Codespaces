@@ -362,9 +362,17 @@ install-docker`. That command first prints a warning:
   you can see what would change.
 
 Only after you type `yes` does it:
-1. run `apt-get install docker.io`;
+1. run `apt-get install docker.io`, plus `docker-buildx` (warned about,
+   not required, if universe is off) and whichever of the support packages
+   are missing (`git curl xz-utils jq iproute2 e2fsprogs socat`);
 2. add you to the `docker` group, which needs a new login;
-3. write `data/state/docker-installed-by-us`.
+3. write `data/state/docker-installed-by-us`, listing only the Docker
+   packages that were not there before.
+
+It refuses a non-Ubuntu host, a host that already has Docker (it only says
+so), root, and a non-terminal. apt's output goes to
+`data/state/install-docker.log`. Built 2026-12-15 and run in a fresh
+`ubuntu:26.04` container (both answers, a second run); not yet on a VPS.
 
 `uninstall` offers to remove Docker **only** when that marker exists. Compose
 is not needed.

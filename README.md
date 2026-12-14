@@ -71,36 +71,40 @@ cd ~ && rm -rf /root/portable-codespaces
 
 ### On the server
 
-1. Packages. `codespace install-docker` will do the Docker part, with a
-   warning, once it exists (Phase 3); until then:
+1. Get the folder:
 
    ```bash
-   sudo apt-get update
-   sudo apt-get install -y docker.io git curl xz-utils jq iproute2 e2fsprogs socat
-   sudo usermod -aG docker $USER
-   exit    # and log in again, for the docker group
+   sudo apt-get update && sudo apt-get install -y git
+   git clone https://github.com/AnimMouse/Portable-Codespaces ~/portable-codespaces
+   cd ~/portable-codespaces
    ```
 
-   On a host that already runs Docker, only the non-Docker packages.
+2. Docker, on a disposable host. It tells you what Docker changes on the
+   host (it is root, and it rewrites the firewall) and installs only after
+   you type `yes`: Ubuntu's `docker.io` and buildx, plus the few packages
+   Portable-Codespaces needs (jq, socat and the like). Then log in again,
+   for the docker group:
 
-2. Check that the caps can be enforced:
+   ```bash
+   ./codespace install-docker
+   exit
+   ```
+
+   On a server that already runs Docker, skip it and install only the
+   others: `sudo apt-get install -y curl xz-utils jq iproute2 e2fsprogs socat`.
+
+3. Check that the caps can be enforced, then make the config:
 
    ```bash
    docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}'   # must say: systemd 2
    cat /sys/fs/cgroup/cgroup.controllers                        # must include: cpu memory pids
-   ```
-
-   On a Raspberry Pi without `memory`, add `cgroup_enable=memory
-   cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot.
-
-3. Install:
-
-   ```bash
-   git clone https://github.com/AnimMouse/Portable-Codespaces ~/portable-codespaces
    cd ~/portable-codespaces
    mkdir -p .portable-codespaces && chmod 700 .portable-codespaces
    cp config.example .portable-codespaces/config
    ```
+
+   On a Raspberry Pi without `memory`, add `cgroup_enable=memory
+   cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot.
 
 4. Edit `.portable-codespaces/config`; every setting is explained there.
    The usual ones:

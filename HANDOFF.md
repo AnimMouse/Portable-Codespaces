@@ -138,7 +138,9 @@ waiting on the full log.
 
 ## Then
 
-- Phase 3: `install-docker`, `gc`, `update`, `uninstall`, `backup`/`restore`
+- `install-docker` (2026-12-15): built, run in a fresh `ubuntu:26.04`
+  container; try it on the next fresh VPS (README step 2).
+- Phase 3: `gc`, `update`, `uninstall`, `backup`/`restore`
   (encrypted, for destroying a disposable VPS between sessions).
 - Isolated mode: deferred until there is a use case (CLAUDE.md §9).
 - `AUTOSTART=1`: needs the caps in place before Docker restarts anything at

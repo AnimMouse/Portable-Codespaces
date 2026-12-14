@@ -149,7 +149,18 @@ host_arch() {
 need_cmds() {
   local c missing=()
   for c in "$@"; do command -v "$c" >/dev/null || missing+=("$c"); done
-  [ ${#missing[@]} -eq 0 ] || die "missing: ${missing[*]} (sudo apt-get install ${missing[*]/xz/xz-utils})"
+  [ ${#missing[@]} -eq 0 ] && return 0
+  local pkgs=() m
+  for m in "${missing[@]}"; do
+    case "$m" in
+      xz) pkgs+=(xz-utils) ;;
+      ss) pkgs+=(iproute2) ;;
+      lsattr|chattr) pkgs+=(e2fsprogs) ;;
+      ssh-add) pkgs+=(openssh-client) ;;
+      *) pkgs+=("$m") ;;
+    esac
+  done
+  die "missing: ${missing[*]} (sudo apt-get install ${pkgs[*]})"
 }
 
 # Docker installed, running, and usable by this user.
@@ -1365,6 +1376,102 @@ cmd_sync() {
   note "synced secrets and config into $name (open a new terminal to see them)"
 }
 
+# --- install-docker (CLAUDE.md §6) ------------------------------------------------
+
+# What setup and the rest need besides Docker, by package.
+SUPPORT_PACKAGES=(git curl xz-utils jq iproute2 e2fsprogs socat)
+# Docker itself; only these are recorded, so `uninstall` can offer them back.
+# docker-buildx: Ubuntu's docker.io has no buildx, and BuildKit builds
+# features faster than the legacy builder (CLAUDE.md §9).
+DOCKER_PACKAGES=(docker.io docker-buildx)
+
+pkg_installed() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
+
+# Opt-in, for disposable hosts: Docker changes the host's firewall and its
+# group is root, so this says so, shows what is there now, and goes on only
+# after a typed `yes`.
+cmd_install_docker() {
+  [ $# -eq 0 ] || usage
+  if command -v docker >/dev/null || command -v dockerd >/dev/null; then
+    note "Docker is already installed ($(docker --version 2>/dev/null || echo dockerd)); nothing to do"
+    id -nG | tr ' ' '\n' | grep -qx docker \
+      || note "this user is not in the docker group: sudo usermod -aG docker $(id -un), then log in again"
+    return 0
+  fi
+  local id=""
+  # shellcheck source=/dev/null
+  [ ! -r /etc/os-release ] || id=$(. /etc/os-release; echo "${ID:-}")
+  [ "$id" = ubuntu ] || die "install-docker installs Ubuntu's docker.io with apt; this host is '${id:-unknown}'"
+  need_cmds sudo apt-get dpkg-query
+
+  cat >&2 <<'EOF'
+
+  install-docker: read this first
+  ---------------------------------
+  This installs Ubuntu's docker.io, and with it:
+
+  * A daemon running as root. Membership of the docker group, which this
+    adds you to, is effectively root on this machine.
+
+  * Changes to the firewall. Docker sets the iptables FORWARD policy to
+    DROP and adds NAT rules, which can break VPNs, libvirt bridges and
+    routed traffic. Ports Docker publishes bypass ufw; Portable-Codespaces
+    publishes editors on 127.0.0.1 only.
+
+  Meant for a disposable host. On a server that already does other jobs,
+  install Docker the way that server is managed instead.
+
+  What is there now:
+EOF
+  local fwd nft
+  fwd=$(sudo iptables -S FORWARD 2>/dev/null | head -n 1 || true)
+  printf '    FORWARD policy:   %s\n' "${fwd:-(no iptables yet)}" >&2
+  if command -v ufw >/dev/null; then
+    printf '    ufw:              %s\n' "$(sudo ufw status 2>/dev/null | head -n 1 || true)" >&2
+  else
+    printf '    ufw:              not installed\n' >&2
+  fi
+  nft=$(sudo nft list tables 2>/dev/null | tr '\n' ' ' || true)
+  printf '    nftables tables:  %s\n' "${nft:-(none)}" >&2
+  local missing_support=() p
+  for p in "${SUPPORT_PACKAGES[@]}"; do pkg_installed "$p" || missing_support+=("$p"); done
+  printf '\n  Packages: %s%s\n\n' "${DOCKER_PACKAGES[*]}" "${missing_support[*]:+, and ${missing_support[*]}}" >&2
+
+  local reply=""
+  [ -t 0 ] || die "install-docker asks before it changes anything; run it in a terminal"
+  read -r -p "  Type yes to install: " reply
+  [ "$reply" = yes ] || die "nothing installed"
+
+  local new_docker=()
+  for p in "${DOCKER_PACKAGES[@]}"; do pkg_installed "$p" || new_docker+=("$p"); done
+  mkdir -p "$STATE"
+  note "installing (apt's output goes to data/state/install-docker.log)"
+  local log="$STATE/install-docker.log"
+  # The log is this user's, so this shell writes it, not sudo.
+  # shellcheck disable=SC2024
+  sudo apt-get update >"$log" 2>&1 || die "apt-get update failed (see $log)"
+  # shellcheck disable=SC2024
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io "${missing_support[@]}" >>"$log" 2>&1 \
+    || die "apt-get install failed (see $log)"
+  # Separately, and only warned about: docker-buildx is in universe, which a
+  # minimal image may not have enabled, and docker.io works without it.
+  # shellcheck disable=SC2024
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-buildx >>"$log" 2>&1 \
+    || warn "docker-buildx did not install; builds use the legacy builder"
+
+  # What uninstall may offer to remove: only the Docker packages that were
+  # not here before.
+  local recorded=()
+  for p in "${new_docker[@]}"; do pkg_installed "$p" && recorded+=("$p"); done
+  printf '%s\n' "${recorded[@]}" > "$STATE/docker-installed-by-us"
+
+  sudo usermod -aG docker "$(id -un)" || die "could not add $(id -un) to the docker group"
+  note "installed: $(docker --version)"
+  local cg; cg=$(sudo docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}' 2>/dev/null || true)
+  [[ ! "$cg" =~ [a-z] ]] || note "cgroup driver and version: $cg (setup needs: systemd 2)"
+  note "log out and in again, so you are in the docker group, then: ./codespace setup"
+}
+
 not_yet() { die "'$1' is not implemented yet (Phase $2, CLAUDE.md §9)"; }
 
 main() {
@@ -1380,7 +1487,7 @@ main() {
   # install stays allowed.
   if [ "$(id -u)" = 0 ]; then
     case "$cmd" in
-      setup|up|new|rebuild|sync|ssh-auth)
+      setup|up|new|rebuild|sync|ssh-auth|install-docker)
         die "not as root: the codespace's user cannot get uid 0, so the editor could not write your checkout. Use a normal user with sudo, in the docker group (README: \"If you log in as root\")" ;;
     esac
   fi
@@ -1413,7 +1520,8 @@ main() {
     tunnel)  cmd_tunnel "$@" ;;
     sync)    cmd_sync "$@" ;;
     ssh-auth) cmd_ssh_auth "$@" ;;
-    install-docker|update|gc|uninstall|backup|restore) not_yet "$cmd" 3 ;;
+    install-docker) cmd_install_docker "$@" ;;
+    update|gc|uninstall|backup|restore) not_yet "$cmd" 3 ;;
     *) echo "codespace: unknown command '$cmd'" >&2; usage ;;
   esac
 }
