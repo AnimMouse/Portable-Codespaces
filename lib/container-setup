@@ -46,6 +46,27 @@ if [ -f /etc/bash.bashrc ] && ! grep -q portable-codespaces /etc/bash.bashrc; th
     >> /etc/bash.bashrc
 fi
 
+# --- apt mirror -----------------------------------------------------------------
+# Ubuntu's own hosts only, so a repo's own sources and anything already
+# pointing elsewhere are left alone, in both the deb822 .sources layout and
+# legacy .list files. Regional variants (us.archive.ubuntu.com) count as
+# Ubuntu's. No apt-get update, as in the NixOS sibling: base images ship
+# with empty lists, so the first install needs one either way.
+if [ -n "${APT_MAIN:-}" ] || [ -n "${APT_SECURITY:-}" ]; then
+  files=$(ls /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null) || true
+  for f in $files; do
+    [ -f "$f" ] || continue
+    if [ -n "${APT_MAIN:-}" ]; then
+      sed -i -E \
+        -e "s#https?://([a-z0-9-]+\.)?archive\.ubuntu\.com/ubuntu/?([[:space:]]|\$)#$APT_MAIN/\2#g" \
+        -e "s#https?://([a-z0-9-]+\.)?ports\.ubuntu\.com/ubuntu-ports/?([[:space:]]|\$)#$APT_MAIN/\2#g" "$f"
+    fi
+    if [ -n "${APT_SECURITY:-}" ]; then
+      sed -i -E "s#https?://security\.ubuntu\.com/ubuntu/?([[:space:]]|\$)#$APT_SECURITY/\1#g" "$f"
+    fi
+  done
+fi
+
 # --- git ------------------------------------------------------------------------
 if ! command -v git >/dev/null 2>&1; then
   echo "container-setup: no git in this image; skipped the credential helper and identity" >&2

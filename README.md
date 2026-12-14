@@ -163,6 +163,14 @@ A choice sticks to the codespace. Anything but `repo` is copied to
 <name>`. Giving `--config` again rewrites it and keeps the old one as `.bak`.
 Every config, whichever you pick, still gets the caps and the refusals.
 
+### apt inside codespaces
+
+Codespaces download packages from the server's own Ubuntu mirror (for
+example `mirrors.digitalocean.com`), usually the nearest there is. Set
+`APT_MIRROR=http://…/ubuntu` in the config to choose another, or
+`APT_MIRROR=off` to keep Ubuntu's defaults. As in any container, run `sudo
+apt-get update` before your first `apt install`.
+
 ### Removing it, until `codespace uninstall` exists (Phase 3)
 
 ```bash

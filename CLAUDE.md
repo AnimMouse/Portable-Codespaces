@@ -162,6 +162,21 @@ Carried over from the NixOS sibling §8:
   into the checkout.
 - The GitHub App broker from the NixOS sibling is not used.
 
+### apt mirror: `APT_MIRROR`, else the host's own (2026-12-14)
+- As in the NixOS sibling, `APT_MIRROR` rewrites a codespace's apt sources
+  from Ubuntu's hosts to a nearer mirror, on `up` and `sync`, in both the
+  deb822 and legacy layouts, without `apt-get update`.
+- Left blank, the host's own mirror is used when the host is Ubuntu (the
+  user's request): a VPS provider's mirror is usually the nearest. Its main
+  and security URIs are read separately, so a host whose security pocket is
+  still `security.ubuntu.com` keeps that for codespaces too. `off` disables
+  it. Non-Ubuntu hosts and non-Ubuntu images are left alone.
+- The host's architecture is the codespaces' (no emulation), so the host's
+  mirror carries the right archive: `ubuntu` on amd64, `ubuntu-ports` on
+  arm64, which the NixOS rewrite does not cover.
+- Like there, it cannot speed up devcontainer features, which apt-install
+  during the image build. `tests/apt.sh` covers the detection.
+
 ### Two containment modes, chosen per host (`MODE` in the config)
 
 | | **host** (default) | **isolated** |
@@ -355,7 +370,7 @@ codespace                    CLI (bash): setup install-docker up new list shell 
                              logs status sync ssh-auth tunnel update gc backup restore uninstall
 lib/                         docker-wrapper, credential helper, in-container setup scripts
 tests/                       wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
-                             the token table); neither needs Docker
+                             the token table), apt.sh (mirror detection); none needs Docker
 manifest                     tool → version, url + sha256 for amd64 and arm64
 templates/devcontainer.json  default for repos without one (mcr devcontainers base:ubuntu, multi-arch)
 config.example
@@ -537,8 +552,9 @@ removes the volumes.
 
 ## 10. Working agreements
 
-- Run `shellcheck -x codespace lib/* tests/*.sh`, `tests/wrapper.sh` and
-  `tests/secrets.sh` before every commit. All must come out clean. A change to what the wrapper
+- Run `shellcheck -x codespace lib/* tests/*.sh`, `tests/wrapper.sh`,
+  `tests/secrets.sh` and `tests/apt.sh` before every commit. All must come
+  out clean. A change to what the wrapper
   allows or refuses gets a case in `tests/wrapper.sh`.
 - **Test against real hosts**, as the siblings do. This container cannot run
   the system. Say what was verified where, and never claim a cap works

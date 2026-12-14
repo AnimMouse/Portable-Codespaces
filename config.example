@@ -86,6 +86,14 @@
 
 #TIMEZONE=Asia/Manila
 
+# Where apt inside codespaces downloads from. Blank (the default): this
+# host's own mirror when the host is Ubuntu, such as mirrors.digitalocean.com
+# or Oracle's clouds.ports.ubuntu.com, which is usually the nearest there is.
+# A URL: that mirror instead (on arm64 it must carry ubuntu-ports). off:
+# leave the images' archive.ubuntu.com alone. Applied on up and sync; it
+# cannot speed up devcontainer features, which install during the build.
+#APT_MIRROR=
+
 # --- Secrets -------------------------------------------------------------------
 # Not here: KEY=value lines in files next to this one (chmod 600), merged
 # broadest first, later keys winning, as Codespaces secrets:

@@ -111,6 +111,13 @@ Ported from the NixOS sibling and run in the dev container (CLAUDE.md §9).
 To work on this repo itself in a codespace, which its own docker-in-docker
 config cannot: `codespace up AnimMouse/Portable-Codespaces --config template`.
 
+## apt mirror (2026-12-14)
+
+`APT_MIRROR`, else the host's own mirror when it is Ubuntu, else `off`. Run
+in the dev container: explicit, auto (this container's host mirror) and
+`off`, with `apt-get update` through the mirror. Not yet seen on a real VPS
+provider's mirror; DigitalOcean's and Oracle's layouts are in `tests/apt.sh`.
+
 ## Then
 
 - Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,

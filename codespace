@@ -397,6 +397,92 @@ editor_healthy() { curl -fsS -m 3 "http://127.0.0.1:$1/healthz" >/dev/null 2>&1;
 
 # --- up --------------------------------------------------------------------------
 
+# --- apt mirror ------------------------------------------------------------------
+
+# Codespace images point apt at archive.ubuntu.com (ports.ubuntu.com on
+# arm64), which may be far from the host. APT_MIRROR picks a nearer one, as in
+# the NixOS sibling; left blank, the host's own mirror is used when the host
+# is Ubuntu, since a VPS provider's mirror (mirrors.digitalocean.com, Oracle's
+# clouds.ports.ubuntu.com) is the nearest there is. `off` leaves apt alone.
+# The host's architecture is the codespaces' (no emulation), so its mirror
+# carries the right archive: ubuntu on amd64, ubuntu-ports on arm64.
+
+# A mirror URL as apt sources write it, safe in a sed replacement: http(s),
+# no spaces, quotes or #.
+valid_mirror() { [[ "$1" =~ ^https?://[A-Za-z0-9.:@_~%+/-]+$ ]]; }
+
+# The host's main archive and security URIs, from its deb822 .sources or a
+# legacy sources.list, for the suite of its own release. Prints two lines,
+# either possibly empty. $1 is the root, for tests.
+host_apt_uris() {
+  local root=${1:-} id="" code=""
+  [ -r "$root/etc/os-release" ] || return 0
+  # shellcheck source=/dev/null
+  id=$(. "$root/etc/os-release"; echo "${ID:-}")
+  # shellcheck source=/dev/null
+  code=$(. "$root/etc/os-release"; echo "${VERSION_CODENAME:-}")
+  [ "$id" = ubuntu ] && [ -n "$code" ] || return 0
+  local suite main="" security=""
+  for suite in "$code" "$code-security"; do
+    local u
+    u=$(awk -v want="$suite" '
+      BEGIN { RS = "" }
+      {
+        uri = ""; suites = ""; deb = 0; enabled = 1
+        n = split($0, line, "\n")
+        for (i = 1; i <= n; i++) {
+          l = line[i]
+          if (l ~ /^Types:/ && l ~ /(^|[ \t])deb([ \t]|$)/) deb = 1
+          if (l ~ /^Enabled:[ \t]*no/) enabled = 0
+          if (l ~ /^URIs:/) { sub(/^URIs:[ \t]*/, "", l); split(l, a, /[ \t]+/); uri = a[1] }
+          if (l ~ /^Suites:/) { sub(/^Suites:/, "", l); suites = " " l " " }
+        }
+        gsub(/\t/, " ", suites)
+        if (deb && enabled && uri != "" && index(suites, " " want " ")) { print uri; exit }
+      }' "$root"/etc/apt/sources.list.d/*.sources 2>/dev/null)
+    if [ -z "$u" ] && [ -r "$root/etc/apt/sources.list" ]; then
+      u=$(awk -v want="$suite" '
+        $1 == "deb" {
+          i = 2
+          if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+          if ($(i + 1) == want) { print $i; exit }
+        }' "$root/etc/apt/sources.list")
+    fi
+    if [ "$suite" = "$code" ]; then main=$u; else security=$u; fi
+  done
+  printf '%s\n%s\n' "$main" "$security"
+}
+
+# Sets APT_MAIN and APT_SECURITY for container-setup: where the codespace's
+# archive and security sources should point, or empty to leave them. Ubuntu's
+# own default hosts count as empty, so nothing is rewritten for nothing.
+APT_MAIN="" APT_SECURITY=""
+resolve_apt_mirror() {
+  APT_MAIN="" APT_SECURITY=""
+  case "${APT_MIRROR:-}" in
+    off) return 0 ;;
+    "")
+      local uris
+      uris=$(host_apt_uris)
+      APT_MAIN=$(sed -n 1p <<< "$uris")
+      APT_SECURITY=$(sed -n 2p <<< "$uris") ;;
+    *)
+      valid_mirror "$APT_MIRROR" || die "APT_MIRROR must be an http(s) URL like http://mirror.example/ubuntu, or off"
+      APT_MAIN=$APT_MIRROR APT_SECURITY=$APT_MIRROR ;;
+  esac
+  local -a defaults=('^https?://archive\.ubuntu\.com/ubuntu/?$' '^https?://ports\.ubuntu\.com/ubuntu-ports/?$'
+                     '^https?://security\.ubuntu\.com/ubuntu/?$')
+  local d
+  for d in "${defaults[@]}"; do
+    [[ ! "$APT_MAIN" =~ $d ]] || APT_MAIN=""
+    [[ ! "$APT_SECURITY" =~ $d ]] || APT_SECURITY=""
+  done
+  # A detected URI that is not plain is not ours to pass into sed.
+  [ -z "$APT_MAIN" ] || valid_mirror "$APT_MAIN" || APT_MAIN=""
+  [ -z "$APT_SECURITY" ] || valid_mirror "$APT_SECURITY" || APT_SECURITY=""
+  APT_MAIN=${APT_MAIN%/} APT_SECURITY=${APT_SECURITY%/}
+}
+
 # --- Identity: secrets, git, dotfiles, ssh-auth (Phase 2) ---------------------
 
 # owner/repo from a git URL, for repos/<owner>/<repo>.secrets: the last two
@@ -537,9 +623,11 @@ stage_identity() {
   secrets_sh "$STAGE/merged" > "$STAGE/in/secrets.sh"
   local signing=0
   [ -s "$STATE/$name/ssh/signing.pub" ] && signing=1
+  resolve_apt_mirror
   {
     printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\n' \
       "${GIT_NAME:-}" "${GIT_EMAIL:-}" "${TIMEZONE:-}" "$signing"
+    printf 'APT_MAIN=%q\nAPT_SECURITY=%q\n' "$APT_MAIN" "$APT_SECURITY"
   } > "$STAGE/in/config.sh"
   cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$STAGE/in/"
 }
