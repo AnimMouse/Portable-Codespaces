@@ -75,7 +75,10 @@
 # Dotfiles, as in Codespaces settings: fetched on this host (with
 # DOTFILES_TOKEN from the secrets, else the GitHub token) into one snapshot
 # per codespace, then installed by the devcontainer CLI at create.
-#DOTFILES_REPOSITORY=AnimMouse/dotfiles-codespaces
+# Identity, signing and git auth are set by Portable-Codespaces itself, so
+# dotfiles are for preferences only; dotfiles that manage signing can turn it
+# off here (CLAUDE.md §3).
+#DOTFILES_REPOSITORY=owner/dotfiles
 #DOTFILES_INSTALL_COMMAND=install.sh
 
 # `codespace ssh-auth <name>`: ssh and commit signing inside a codespace.

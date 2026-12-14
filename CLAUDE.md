@@ -162,6 +162,15 @@ Carried over from the NixOS sibling §8:
   to github.com through `GIT_CONFIG_*` for that one command, never written
   into the checkout.
 - The GitHub App broker from the NixOS sibling is not used.
+- **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
+  signing, the credential helper and `init.defaultBranch main` are all set at
+  system level by `lib/container-setup`, so a user's dotfiles can still
+  override them and nothing here depends on any dotfiles repo. The user's
+  `AnimMouse/dotfiles-codespaces` is now for GitHub Codespaces only (its
+  README says so) and is not set as `DOTFILES_REPOSITORY` here: its signing
+  setup wrote `commit.gpgsign = false` whenever it ran before `ssh-auth`,
+  which overrode the system's `true`. `DOTFILES_REPOSITORY` stays for any
+  dotfiles that carry only preferences.
 
 ### apt mirror: `APT_MIRROR`, else the host's own (2026-12-14)
 - As in the NixOS sibling, `APT_MIRROR` rewrites a codespace's apt sources

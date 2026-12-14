@@ -77,6 +77,10 @@ install -m 0755 "$dir/git-credential-codespace" /usr/local/bin/git-credential-co
 # Only for github.com: the token must never be offered to another host.
 git config --system --replace-all credential.https://github.com.helper codespace
 
+# main, as GitHub names new repos: git 2.x still starts `git init` on master
+# (main only from Git 3.0). System level, so a user's own config still wins.
+git config --system init.defaultBranch main
+
 [ -z "${GIT_NAME:-}" ]  || git config --system user.name "$GIT_NAME"
 [ -z "${GIT_EMAIL:-}" ] || git config --system user.email "$GIT_EMAIL"
 
