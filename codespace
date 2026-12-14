@@ -20,7 +20,7 @@
 #   codespace sync <name>                re-push secrets and config
 #   codespace ssh-auth <name>            unlock SSH_KEY into the agent
 #   codespace tunnel [name]              the ssh -L line for your PC
-#   codespace update                     move tools to the manifest's versions
+#   codespace update                     git pull this install, then its pinned tools
 #   codespace gc                         remove codespaces idle past RETENTION_DAYS
 #   codespace backup <file>              archive the work, encrypted, to move off the host
 #   codespace restore <file>             bring a backup back into a fresh install
@@ -1713,6 +1713,65 @@ cmd_uninstall() {
   echo "  not touched; on a host of your own: docker builder prune"
 }
 
+# --- update -------------------------------------------------------------------------
+
+# Codespaces whose container still mounts an older code-server than
+# apps/code-server/current: each keeps the version it was created with, so an
+# update never pulls the editor from under a running one.
+report_old_editors() {
+  local current d n src old=()
+  current=$(readlink "$APPS/code-server/current" 2>/dev/null) || return 0
+  for d in "$STATE"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ -n "$(container_of "$n")" ] || continue
+    src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/code-server"}}{{.Source}}{{end}}{{end}}' "$(container_of "$n")")
+    [ -z "$src" ] || [ "$(basename "$src")" = "$current" ] || old+=("$n ($(basename "$src"))")
+  done
+  [ ${#old[@]} -eq 0 ] \
+    || note "still on an older code-server until you rebuild them: ${old[*]}; codespace rebuild <name> moves one to $current"
+}
+
+# git pull of this install, then the manifest's tools. Old tool versions stay
+# in apps/ until gc finds nothing using them (CLAUDE.md §3).
+cmd_update() {
+  if [ "${1:-}" = --after-pull ]; then
+    # The new codespace, started by the old one: bash reads a script as it
+    # runs it, so the old process must not go on after the pull replaced it.
+    local t
+    for t in "${TOOLS[@]}"; do install_tool "$t"; done
+    write_shims
+    report_old_editors
+    note "update done"
+    return 0
+  fi
+  [ $# -eq 0 ] || usage
+  need_cmds git
+  [ -d "$ROOT/.git" ] || die "this install is not a git clone, so it cannot pull; clone a new one and move .portable-codespaces/ and data/ into it"
+  require_docker
+  require_disk
+  local dirty
+  dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no)
+  [ -z "$dirty" ] || die "the install's own files have local changes; commit, stash or undo them first:
+$dirty"
+  git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1 \
+    || die "the current branch tracks nothing to update from (git -C $ROOT branch -u origin/main)"
+  note "fetching"
+  git -C "$ROOT" fetch --quiet || die "git fetch failed"
+  local old new
+  old=$(git -C "$ROOT" rev-parse HEAD)
+  new=$(git -C "$ROOT" rev-parse '@{u}')
+  if [ "$old" = "$new" ]; then
+    note "already up to date ($(git -C "$ROOT" log -1 --format='%h %s'))"
+  else
+    git -C "$ROOT" merge --ff-only --quiet '@{u}' \
+      || die "this install has commits of its own, so it cannot fast-forward; sort that out with git in $ROOT"
+    note "updated $(git -C "$ROOT" rev-parse --short "$old")..$(git -C "$ROOT" rev-parse --short "$new"):"
+    git -C "$ROOT" log --format='      %h %s' "$old..$new" >&2
+  fi
+  exec "$ROOT/codespace" update --after-pull
+}
+
 not_yet() { die "'$1' is not implemented yet (Phase $2, CLAUDE.md §9)"; }
 
 main() {
@@ -1728,7 +1787,7 @@ main() {
   # install stays allowed.
   if [ "$(id -u)" = 0 ]; then
     case "$cmd" in
-      setup|up|new|rebuild|sync|ssh-auth|install-docker)
+      setup|up|new|rebuild|sync|ssh-auth|install-docker|update)
         die "not as root: the codespace's user cannot get uid 0, so the editor could not write your checkout. Use a normal user with sudo, in the docker group (README: \"If you log in as root\")" ;;
     esac
   fi
@@ -1763,7 +1822,8 @@ main() {
     ssh-auth) cmd_ssh_auth "$@" ;;
     install-docker) cmd_install_docker "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
-    update|gc|backup|restore) not_yet "$cmd" 3 ;;
+    update)  cmd_update "$@" ;;
+    gc|backup|restore) not_yet "$cmd" 3 ;;
     *) echo "codespace: unknown command '$cmd'" >&2; usage ;;
   esac
 }

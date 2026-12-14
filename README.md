@@ -205,6 +205,19 @@ example `mirrors.digitalocean.com`), usually the nearest there is. Set
 `APT_MIRROR=off` to keep Ubuntu's defaults. As in any container, run `sudo
 apt-get update` before your first `apt install`.
 
+### Updating
+
+```bash
+./codespace update
+```
+
+It pulls the newest Portable-Codespaces into the folder (refusing if you
+changed its files, or if it cannot simply fast-forward), shows what came in,
+then downloads and checks any tool versions the new manifest pins. Your
+config, secrets and `data/` are never touched. Running codespaces keep the
+code-server they were created with; `update` names them, and `./codespace
+rebuild <name>` moves one to the new version.
+
 ### Removing it
 
 ```bash

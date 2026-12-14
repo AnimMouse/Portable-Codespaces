@@ -543,7 +543,16 @@ survives `rebuild`, a failed rebuild, and `rm` followed by `up`; `rm --repo`
 removes the volumes.
 
 ### Phase 3 — Cleanup and disposable hosts
-- `install-docker`, `gc`, `update`.
+- `install-docker`, `gc`, `update`. **`update` built 2026-12-15:** refuses
+  below the disk floor, with local changes to the install's own files, or
+  when it cannot fast-forward; `git merge --ff-only @{u}`, shows the new
+  commits, then **execs the new `codespace update --after-pull`** (bash reads
+  a script as it runs it, so the old process must not continue after the
+  pull replaced its file), which installs the manifest's tools and names
+  codespaces still mounting an older code-server. Old versions stay until
+  `gc`. Run in a throwaway clone with its own origin: behind, up to date,
+  local change, diverged, and a real manifest bump (devcontainer 0.89.0
+  downloaded, verified, switched to).
 - `uninstall`, which is dry-run by default and lists exactly what it would
   remove, then needs `--yes`. **Built 2026-12-15** and run in the dev
   container with a production stand-in (a container and images pulled
