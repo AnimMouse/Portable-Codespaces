@@ -37,9 +37,37 @@ work, without disturbing it:
 
 ## Getting started on a fresh VPS
 
-Ubuntu 24.04 or 26.04, x86_64 or arm64, with sudo. Everything besides the
+Ubuntu 24.04 or 26.04, x86_64 or arm64, as a normal user with sudo (not
+root; see below if root is all your provider gives you). Everything besides the
 apt packages below is downloaded into the folder, pinned and checksummed in
 [`manifest`](manifest).
+
+### If you log in as root
+
+Some providers, DigitalOcean among them, give you only `root`.
+Portable-Codespaces refuses to run as root, because the codespace's user
+cannot be given uid 0. Everything the server made for it, your checkout
+included, would belong to someone the editor is not. Make a normal user
+once, as root:
+
+```bash
+adduser you                                   # pick a password; sudo asks for it
+usermod -aG sudo you
+rsync --archive --chown=you:you ~/.ssh /home/you   # your SSH key, for logging in as you
+```
+
+Then log in as that user (`ssh you@your-server`, and `ssh -A -L …` later
+on) and follow the steps below from there. If you already installed as
+root, clean that up first, as root:
+
+```bash
+cd /root/portable-codespaces
+./codespace list                                   # then, for each:
+./codespace rm <name> --repo
+docker network rm portable-codespaces
+find apps/code-server -exec chattr -i {} +
+cd ~ && rm -rf /root/portable-codespaces
+```
 
 ### On the server
 
@@ -82,6 +110,7 @@ apt packages below is downloaded into the folder, pinned and checksummed in
    GIT_NAME="Your Name"
    GIT_EMAIL=you@example.com
    #DOTFILES_REPOSITORY=owner/dotfiles
+#DOTFILES_INSTALL_COMMAND=install.sh    # exactly as named in that repo
    #TIMEZONE=Asia/Manila
    #CPU_MAX=50%                    # the defaults; raise them on a box of your own
    #MEM_MAX=40%

@@ -50,6 +50,7 @@ VM.
 | The browser is Firefox, and the user dislikes Electron | The editor is code-server in the browser. Never propose VS Code Desktop or Remote-SSH as the primary interface |
 | The NixOS VM already uses `localhost:8001-8020` on the PC | Each host needs its own `PORT_BASE` so tunnelled ports don't collide (§3) |
 | sudo is available and acceptable | Use it for `chattr`, cgroup setup and uninstall. Keep each use narrow and say why |
+| Some providers (DigitalOcean) log you in **as root** | `setup`, `up`, `new`, `rebuild`, `sync` and `ssh-auth` refuse root (§8); the README shows making a normal user. `list`, `rm` and the rest still work, to clean up a root install |
 | Projects that need Docker inside the codespace stay on the NixOS VM | docker-in-docker inside codespaces is a non-goal (§4) |
 
 ---
@@ -426,7 +427,9 @@ details.
 | `git -C <dir>` in a folder without its own `.git` answers for the nearest repo above it, here the install | Check for `<dir>/.git` first: a `new` codespace otherwise took the install's origin, and its repo-scoped secrets (found 2026-12-14) |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
-| The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts. Note it when an image disables it |
+| The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts and write the checkout. Its `updateUID.Dockerfile` **skips it when the uid is taken in the image, root's 0 included**, so as root on the host the editor (uid 1000) could not write anything the host made. Root is refused; any other mismatch is warned about after `up` (`check_uid`) (found 2026-12-14, on the user's DigitalOcean droplet) |
+| git refuses a repo owned by another uid ("dubious ownership"), which broke the CLI's clone of the dotfiles snapshot | `safe.directory` for `/opt/codespace-dotfiles` through `--remote-env GIT_CONFIG_*`, which does not outlive `up` |
+| A `DOTFILES_INSTALL_COMMAND` typo (`install.sh.`, as in the Sprites sibling) | Warn that it is not in the repo and leave it out, so the CLI tries the usual install scripts |
 | Secrets in command lines show up in `ps` | Values travel only in files (0600), never in argv or URLs |
 
 ---

@@ -676,10 +676,25 @@ fetch_dotfiles() {
     git_with_token "$token" clone --quiet -- "$url" "$dir" >&2 \
       || { rm -rf "$dir"; die "could not fetch the dotfiles from $url"; }
   fi
+  # safe.directory, for the CLI's clone of the snapshot only (--remote-env
+  # does not outlive `up`): git refuses a repo owned by another uid, which it
+  # is whenever the container user did not get this user's uid (§8).
   DOTFILES_ARGS=(--mount "type=bind,source=$dir,target=/opt/codespace-dotfiles"
-                 --dotfiles-repository /opt/codespace-dotfiles)
-  [ -z "${DOTFILES_INSTALL_COMMAND:-}" ] \
-    || DOTFILES_ARGS+=(--dotfiles-install-command "$DOTFILES_INSTALL_COMMAND")
+                 --dotfiles-repository /opt/codespace-dotfiles
+                 --remote-env GIT_CONFIG_COUNT=2
+                 --remote-env GIT_CONFIG_KEY_0=safe.directory
+                 --remote-env GIT_CONFIG_VALUE_0=/opt/codespace-dotfiles
+                 --remote-env GIT_CONFIG_KEY_1=safe.directory
+                 --remote-env GIT_CONFIG_VALUE_1=/opt/codespace-dotfiles/.git)
+  if [ -n "${DOTFILES_INSTALL_COMMAND:-}" ]; then
+    if [ -e "$dir/$DOTFILES_INSTALL_COMMAND" ]; then
+      DOTFILES_ARGS+=(--dotfiles-install-command "$DOTFILES_INSTALL_COMMAND")
+    else
+      # A typo (`install.sh.`) would otherwise fail quietly inside `up`. Left
+      # out, the CLI tries the usual install scripts, as Codespaces does.
+      warn "DOTFILES_INSTALL_COMMAND '$DOTFILES_INSTALL_COMMAND' is not in the dotfiles repo; trying the usual install scripts instead"
+    fi
+  fi
 }
 
 # devcontainer CLI with the wrapper as its docker. Every CODESPACE_* value
@@ -913,6 +928,19 @@ start_editor() {
   die "the editor did not answer on 127.0.0.1:$port within 60s (codespace logs $name)"
 }
 
+# The devcontainer CLI gives the container user this user's uid, which is
+# what lets the editor write the checkout and reach the ssh-auth socket. It
+# skips that when the uid is taken in the image, or the image sets
+# updateRemoteUserUID false; say so here, rather than as permission errors
+# later.
+check_uid() {
+  local name=$1 cid=$2 user cuid
+  user=$(sget "$name" remote_user)
+  cuid=$(docker exec "$cid" id -u "$user" 2>/dev/null) || return 0
+  [ "$cuid" = "$(id -u)" ] && return 0
+  warn "$name's user $user has uid $cuid, but you are uid $(id -u): the editor may not be able to write the checkout or use ssh-auth. Its image keeps $user's uid (updateRemoteUserUID false, or uid $(id -u) is taken there)"
+}
+
 # Create or start: the shared path of up, new and rebuild.
 bring_up() {
   local name=$1; shift
@@ -958,6 +986,7 @@ bring_up() {
   sput "$name" remote_user "$(jq -r '.remoteUser' <<< "$result")"
   sput "$name" remote_folder "$(jq -r '.remoteWorkspaceFolder' <<< "$result")"
   verify_container "$name" "$(jq -r '.containerId' <<< "$result")"
+  check_uid "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
   record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
   if [ -s "$(ssh_dir "$name")/signing.pub" ] && ! agent_alive "$name"; then
@@ -1328,6 +1357,16 @@ main() {
     -h|--help|help) usage 0 ;;
   esac
   load_config
+  # Not as root: the devcontainer CLI cannot give the container user uid 0,
+  # so everything made here (checkouts, the dotfiles snapshot, the ssh-auth
+  # socket) would belong to someone the editor is not. Cleaning up a root
+  # install stays allowed.
+  if [ "$(id -u)" = 0 ]; then
+    case "$cmd" in
+      setup|up|new|rebuild|sync|ssh-auth)
+        die "not as root: the codespace's user cannot get uid 0, so the editor could not write your checkout. Use a normal user with sudo, in the docker group (README: \"If you log in as root\")" ;;
+    esac
+  fi
   # --config for the commands that create containers, taken out here so that
   # each command's own parsing never sees it.
   case "$cmd" in

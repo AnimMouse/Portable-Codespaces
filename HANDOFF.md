@@ -118,6 +118,15 @@ in the dev container: explicit, auto (this container's host mirror) and
 `off`, with `apt-get update` through the mirror. Not yet seen on a real VPS
 provider's mirror; DigitalOcean's and Oracle's layouts are in `tests/apt.sh`.
 
+## Root and dotfiles fixes (2026-12-14)
+
+From the user's DigitalOcean droplet, run as root: the dotfiles clone failed
+with "dubious ownership", and the install command had a typo. Root is now
+refused (README "If you log in as root"), a uid mismatch after `up` is
+warned about, the dotfiles clone has `safe.directory`, and a missing install
+command is warned about. All four reproduced and checked in the dev
+container.
+
 ## Then
 
 - Phase 3: isolated mode, `install-docker`, `gc`, `update`, `uninstall`,
