@@ -333,9 +333,15 @@ exists, and `MODE=isolated` is refused.
   - publishing ports on anything but `127.0.0.1`.
 - `setup` records the image IDs already present in `data/state/preexisting-images`.
 - `uninstall` and `gc` remove only images that:
-  - we pulled or built;
+  - we pulled or built, **named positively** (`our_image_ids`): `vsc-*`
+    images, which the devcontainer CLI builds, and the base images in
+    `data/state/pulled-images`, which `up` records only when they were not
+    on the host before it. "Not in preexisting-images" alone is not enough
+    on production, which pulls images after our `setup` too;
   - are absent from that record;
   - no container uses, whatever its label.
+- Docker's build cache is shared and has no owner to filter by, so it is
+  never pruned; `uninstall` says how to on a host of your own.
 
 ### Disk floor
 - `up`, `rebuild` and `update` refuse to run below `DISK_FLOOR`, default:
@@ -440,6 +446,7 @@ details.
 | Anything in `install.sh` that waits for input hangs `up` | Non-interactive `ssh-keygen` (`-P ""`), stdin closed |
 | The devcontainer CLI mounts the nearest **git root**, not the workspace folder (`--mount-workspace-git-root` defaults to true) | A workspace without its own `.git` (`new`) would mount the whole install, a git checkout, secrets included. Pass `--mount-workspace-git-root false`; the wrapper refuses that mount anyway (found 2026-12-04) |
 | `git -C <dir>` in a folder without its own `.git` answers for the nearest repo above it, here the install | Check for `<dir>/.git` first: a `new` codespace otherwise took the install's origin, and its repo-scoped secrets (found 2026-12-14) |
+| **With BuildKit, a build's base image never enters Docker's image list**; it lives only in the build cache. With the legacy builder (Ubuntu's `docker.io` without buildx) it does | The only images a BuildKit host gets from us are `vsc-*`. `pulled-images` matters on legacy-builder hosts. The build cache is shared and left alone (found 2026-12-15) |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
 | The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts and write the checkout. Its `updateUID.Dockerfile` **skips it when the uid is taken in the image, root's 0 included**, so as root on the host the editor (uid 1000) could not write anything the host made. Root is refused; any other mismatch is warned about after `up` (`check_uid`) (found 2026-12-14, on the user's DigitalOcean droplet) |
@@ -538,7 +545,11 @@ removes the volumes.
 ### Phase 3 — Cleanup and disposable hosts
 - `install-docker`, `gc`, `update`.
 - `uninstall`, which is dry-run by default and lists exactly what it would
-  remove, then needs `--yes`.
+  remove, then needs `--yes`. **Built 2026-12-15** and run in the dev
+  container with a production stand-in (a container and images pulled
+  after `setup`, which it left alone), template volumes, an ssh-auth agent
+  and a dirty checkout; the Docker-package offer in a fresh `ubuntu:26.04`
+  container. Not yet run on a real host, so the slice revert is untested.
 - `backup` and `restore`, so a disposable VPS can be destroyed between
   sessions (a stopped droplet is still billed) and the work brought back on
   a fresh one. Agreed with the user 2026-12-13:

@@ -33,7 +33,7 @@ work, without disturbing it:
 - Nothing global on the host's Docker is touched; everything created is
   labelled, and only labelled things are ever removed.
 - Editors listen on `127.0.0.1` only. Nothing starts at boot unless you ask.
-- `codespace uninstall` will remove everything it created (Phase 3; by hand until then, below).
+- `codespace uninstall` removes everything it created, and only that.
 
 ## Getting started on a fresh VPS
 
@@ -204,17 +204,22 @@ example `mirrors.digitalocean.com`), usually the nearest there is. Set
 `APT_MIRROR=off` to keep Ubuntu's defaults. As in any container, run `sudo
 apt-get update` before your first `apt install`.
 
-### Removing it, until `codespace uninstall` exists (Phase 3)
+### Removing it
 
 ```bash
 cd ~/portable-codespaces
-./codespace list                                   # then, for each:
-./codespace rm <name> --repo                       # also its volumes
-docker network rm portable-codespaces
-docker images | grep -E '^vsc-'                    # remove these with docker rmi
-sudo find apps/code-server -exec chattr -i {} +    # code-server is immutable
+./codespace uninstall          # lists what it would remove; changes nothing
+./codespace uninstall --yes    # removes it
 cd ~ && rm -rf ~/portable-codespaces
 ```
+
+It removes only what it made: the codespaces' containers and volumes, the
+`vsc-*` images and the base images it pulled, its network, the caps, the
+ssh-auth agents and code-server's immutable bit. Images and containers that
+were there before, or that anything else uses, are left alone. If
+`install-docker` added Docker, it asks whether to remove that too. It
+leaves the folder itself, and first names any checkout with work that is
+on no remote (uncommitted changes, stashes, unpushed commits).
 
 On a disposable VPS, a provider snapshot keeps your work between sessions
 until `backup` and `restore` exist (Phase 3).

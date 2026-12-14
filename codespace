@@ -852,8 +852,78 @@ remove_volumes() {
 }
 
 
+# --- Which images are ours --------------------------------------------------------
+# uninstall and gc may only remove images this install brought (CLAUDE.md §5),
+# and on production "not in preexisting-images" is not enough: production
+# pulls images after our setup too. So ours are named positively:
+#   - vsc-* images, which the devcontainer CLI builds;
+#   - base images in data/state/pulled-images: what a codespace's config
+#     names (image, or a Dockerfile's FROM), recorded by `up` only when it was
+#     not on the host before that up.
+PULLED="$STATE/pulled-images"
+
+# The base images a codespace's config asks for, from read-configuration's
+# output: its image, or the FROM lines of its Dockerfile, without stage names
+# and anything built from ARGs.
+base_image_refs() {
+  local json=$1 image dockerfile cfgdir context
+  image=$(jq -r '.configuration.image // empty' <<< "$json")
+  if [ -n "$image" ]; then echo "$image"; return 0; fi
+  dockerfile=$(jq -r '.configuration.build.dockerfile // .configuration.dockerFile // empty' <<< "$json")
+  [ -n "$dockerfile" ] || return 0
+  cfgdir=$(dirname "$(jq -r '.configuration.configFilePath.fsPath // empty' <<< "$json")")
+  context=$(jq -r '.configuration.build.context // "."' <<< "$json")
+  local f="$cfgdir/$dockerfile"
+  [ -f "$f" ] || f="$cfgdir/$context/$dockerfile"
+  [ -f "$f" ] || return 0
+  awk '
+    toupper($1) == "FROM" {
+      i = 2; while ($i ~ /^--/) i++
+      ref = $i; stage = (toupper($(i + 1)) == "AS") ? $(i + 2) : ""
+      if (ref != "scratch" && ref !~ /\$/ && !(ref in stages)) print ref
+      if (stage != "") stages[stage] = 1
+    }' "$f" | sort -u
+}
+
+# Records refs that are on the host now; called with the ones that were not
+# there before this up.
+record_pulled() {
+  local ref
+  for ref in "$@"; do
+    docker image inspect "$ref" >/dev/null 2>&1 || continue
+    grep -qxF "$ref" "$PULLED" 2>/dev/null || echo "$ref" >> "$PULLED"
+  done
+}
+
+# Image IDs that are ours, as above, not in preexisting-images.
+our_image_ids() {
+  local ref
+  {
+    docker images --no-trunc --format '{{.Repository}} {{.ID}}' | awk '$1 ~ /^vsc-/ { print $2 }'
+    if [ -s "$PULLED" ]; then
+      while IFS= read -r ref; do
+        docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true
+      done < "$PULLED"
+    fi
+  } | sort -u | grep -vxF -f <(cat "$STATE/preexisting-images" 2>/dev/null; echo "-") || true
+}
+
+# Image IDs that any container, ours or not, uses.
+used_image_ids() {
+  local ids=()
+  mapfile -t ids < <(docker ps -aq)
+  [ ${#ids[@]} -eq 0 ] || docker inspect -f '{{.Image}}' "${ids[@]}" | sort -u
+}
+
+# An image's tags, or its ID when it has none.
+image_label() {
+  local tags; tags=$(docker image inspect -f '{{join .RepoTags " "}}' "$1" 2>/dev/null)
+  echo "${tags:-${1#sha256:}}"
+}
+
 # Compose-based configs create their containers through compose, which the
 # wrapper cannot cap, so they are refused up front with a clear reason.
+CONFIG_JSON=""
 refuse_compose() {
   local name=$1; shift
   local out
@@ -862,6 +932,7 @@ refuse_compose() {
   if jq -e '.configuration.dockerComposeFile // empty' <<< "$out" >/dev/null; then
     die "$name's devcontainer.json uses Docker Compose, which is not supported yet: its containers would run uncapped"
   fi
+  CONFIG_JSON=$out
 }
 
 # The checks every container start depends on, in the order that keeps
@@ -966,6 +1037,11 @@ bring_up() {
   cfg=("${CFG[@]}")
   preflight
   refuse_compose "$name" "${cfg[@]}"
+  # Base images not on the host yet: what this up will pull, and so ours.
+  local ref new_bases=()
+  while IFS= read -r ref; do
+    [ -z "$ref" ] || docker image inspect "$ref" >/dev/null 2>&1 || new_bases+=("$ref")
+  done < <(base_image_refs "$CONFIG_JSON")
   note "starting $name (devcontainer up)"
   # --no-lockfile with a generated config: the CLI would otherwise write a
   # lockfile into the checkout's .devcontainer/ (NixOS sibling §8). Only `up`
@@ -992,6 +1068,7 @@ bring_up() {
           --mount "type=bind,source=$(ssh_dir "$name"),target=/opt/codespace-ssh" \
           --secrets-file "$STAGE/secrets.json" \
           "${DOTFILES_ARGS[@]}" "${cfg[@]}" "$@") || {
+    record_pulled "${new_bases[@]+"${new_bases[@]}"}"
     # The CLI buries the wrapper's reason under its own stack trace; repeat
     # it last, where it is seen.
     [ ! -s "$refusals" ] || die "$name was refused: $(tail -n 1 "$refusals")"
@@ -1008,6 +1085,7 @@ bring_up() {
     die "devcontainer up failed for $name"
   }
   rm -f "$STATE/$name/failed"
+  record_pulled "${new_bases[@]+"${new_bases[@]}"}"
   result=$(tail -n 1 <<< "$out")
   jq -e '.outcome == "success"' <<< "$result" >/dev/null \
     || die "devcontainer up did not succeed: $result"
@@ -1472,6 +1550,156 @@ EOF
   note "log out and in again, so you are in the docker group, then: ./codespace setup"
 }
 
+# --- uninstall (CLAUDE.md §1 criterion 3, §5) --------------------------------------
+
+# Checkouts holding work that is not on any remote: changes, stashes, or
+# commits on no remote branch. Printed before the folder is deleted by hand.
+unsaved_work() {
+  local d name what
+  for d in "$WORKSPACES"/*/; do
+    [ -e "$d/.git" ] || continue
+    name=$(basename "$d") what=()
+    [ -z "$(git -C "$d" status --porcelain 2>/dev/null)" ] || what+=("uncommitted changes")
+    [ -z "$(git -C "$d" stash list 2>/dev/null)" ] || what+=("stashes")
+    [ -z "$(git -C "$d" log --branches --not --remotes --oneline 2>/dev/null | head -n 1)" ] || what+=("unpushed commits")
+    if [ ${#what[@]} -gt 0 ]; then
+      local list; list=$(IFS=,; echo "${what[*]}")
+      printf '    %s: %s\n' "$name" "${list//,/, }"
+    fi
+  done
+}
+
+# Dry run by default: lists exactly what it would remove, all of it ours by
+# label or by record, then does it with --yes. The folder itself is left for
+# `rm -rf`, after a word about checkouts with unsaved work.
+cmd_uninstall() {
+  local yes=0
+  case "${1:-}" in
+    --yes) yes=1 ;;
+    "") ;;
+    *) usage ;;
+  esac
+
+  local have_docker=0
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then have_docker=1; fi
+
+  local -a containers=() volumes=() images=() agents=() kept_images=()
+  local network="" slice=0 immutable=0 id v d
+  if [ "$have_docker" = 1 ]; then
+    mapfile -t containers < <(docker ps -aq --filter "label=$LABEL")
+    if [ -d "$VOLUMES" ]; then
+      while IFS= read -r v; do
+        [ -n "$v" ] && docker volume inspect "$v" >/dev/null 2>&1 && volumes+=("$v")
+      done < <(cat "$VOLUMES"/* 2>/dev/null | sort -u)
+    fi
+    docker network inspect "$NETWORK" >/dev/null 2>&1 && network=$NETWORK
+    # Ours, and used by no container that will still exist afterwards.
+    local -a others=()
+    mapfile -t others < <(comm -23 <(docker ps -aq | sort) <(printf '%s\n' "${containers[@]+"${containers[@]}"}" | sort))
+    local used=""
+    [ ${#others[@]} -eq 0 ] || used=$(docker inspect -f '{{.Image}}' "${others[@]}" | sort -u)
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      if grep -qxF "$id" <<< "$used"; then kept_images+=("$id"); else images+=("$id"); fi
+    done < <(our_image_ids)
+  fi
+  for d in "$STATE"/*/ssh/agent.pid; do [ -f "$d" ] && agents+=("$(basename "$(dirname "$(dirname "$d")")")"); done
+  [ -d "/run/systemd/system.control/$SLICE.d" ] && slice=1
+  [ -d "$APPS/code-server" ] && immutable=1
+
+  echo "Portable-Codespaces would remove:"
+  echo "  codespace containers (${#containers[@]}):"
+  for id in "${containers[@]+"${containers[@]}"}"; do
+    printf '    %s\n' "$(docker inspect -f '{{index .Config.Labels "'"$LABEL"'"}} ({{.State.Status}})' "$id")"
+  done
+  echo "  their volumes (${#volumes[@]}):"
+  for v in "${volumes[@]+"${volumes[@]}"}"; do printf '    %s\n' "$v"; done
+  echo "  images it built or pulled (${#images[@]}):"
+  for id in "${images[@]+"${images[@]}"}"; do printf '    %s\n' "$(image_label "$id")"; done
+  [ -z "$network" ] || echo "  docker network: $network"
+  [ ${#agents[@]} -eq 0 ] || echo "  ssh-auth agents: ${agents[*]}"
+  [ "$slice" = 0 ] || echo "  the caps on $SLICE (runtime properties under /run)"
+  [ "$immutable" = 0 ] || echo "  the immutable bit on apps/code-server (so the folder can be deleted)"
+  if [ "$have_docker" = 0 ]; then
+    echo "  (Docker is not reachable, so its containers, volumes and images were not looked at)"
+  fi
+  if [ ${#kept_images[@]} -gt 0 ]; then
+    echo "Kept, because another container uses them:"
+    for id in "${kept_images[@]}"; do printf '    %s\n' "$(image_label "$id")"; done
+  fi
+  local docker_pkgs=""
+  [ ! -s "$STATE/docker-installed-by-us" ] || docker_pkgs=$(paste -sd' ' "$STATE/docker-installed-by-us")
+  [ -z "$docker_pkgs" ] || echo "Offered separately, as install-docker added them: $docker_pkgs"
+
+  if [ "$yes" = 0 ]; then
+    echo
+    echo "Nothing was changed. codespace uninstall --yes does the above."
+    return 0
+  fi
+
+  for d in "${agents[@]+"${agents[@]}"}"; do stop_agent "$d"; done
+  if [ ${#containers[@]} -gt 0 ]; then
+    docker rm -f "${containers[@]}" >/dev/null && note "removed ${#containers[@]} containers"
+  fi
+  if [ ${#volumes[@]} -gt 0 ]; then
+    docker volume rm "${volumes[@]}" >/dev/null && note "removed ${#volumes[@]} volumes"
+    rm -f "$VOLUMES"/*
+  fi
+  # Children before parents (a -uid image is built on a -features one, on a
+  # base): retried while each pass removes something.
+  local left=("${images[@]+"${images[@]}"}") next progress=1 removed=0
+  while [ ${#left[@]} -gt 0 ] && [ "$progress" = 1 ]; do
+    progress=0 next=()
+    for id in "${left[@]}"; do
+      local -a refs=()
+      docker image inspect "$id" >/dev/null 2>&1 || { progress=1; continue; }
+      read -ra refs <<< "$(docker image inspect -f '{{join .RepoTags " "}}' "$id")"
+      [ ${#refs[@]} -gt 0 ] || refs=("$id")
+      # Untagging the last tag deletes the image; what counts is that it is
+      # gone, not rmi's exit status.
+      docker rmi "${refs[@]}" >/dev/null 2>&1 || true
+      if docker image inspect "$id" >/dev/null 2>&1; then next+=("$id"); else progress=1 removed=$((removed + 1)); fi
+    done
+    left=("${next[@]+"${next[@]}"}")
+  done
+  [ "$removed" = 0 ] || note "removed $removed images"
+  [ ${#left[@]} -eq 0 ] || warn "could not remove these images: $(for id in "${left[@]}"; do image_label "$id"; done | tr '\n' ' ')"
+  rm -f "$PULLED"
+  if [ -n "$network" ]; then docker network rm "$network" >/dev/null && note "removed the docker network $network"; fi
+  if [ "$slice" = 1 ]; then
+    sudo systemctl revert "$SLICE" >/dev/null && note "removed the caps on $SLICE"
+  fi
+  if [ "$immutable" = 1 ]; then
+    sudo find "$APPS/code-server" ! -type l -exec chattr -i {} + && note "cleared the immutable bit on apps/code-server"
+  fi
+
+  if [ -n "$docker_pkgs" ]; then
+    local reply=""
+    if [ -t 0 ]; then
+      read -r -p "Remove the Docker packages install-docker added ($docker_pkgs)? [y/N] " reply
+    fi
+    if [ "$reply" = y ] || [ "$reply" = Y ]; then
+      # shellcheck disable=SC2086
+      sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y $docker_pkgs >/dev/null \
+        && rm -f "$STATE/docker-installed-by-us" \
+        && note "removed $docker_pkgs. Their dependencies: sudo apt-get autoremove; Docker's data: sudo rm -rf /var/lib/docker /var/lib/containerd"
+    else
+      note "kept Docker"
+    fi
+  fi
+
+  echo
+  echo "Left for you: the folder itself, $ROOT."
+  local unsaved; unsaved=$(unsaved_work)
+  if [ -n "$unsaved" ]; then
+    echo "  These checkouts hold work that is on no remote; push or copy it first:"
+    echo "$unsaved"
+  fi
+  echo "  Then: rm -rf $ROOT"
+  echo "  Docker's build cache is shared with everything else on this host and was"
+  echo "  not touched; on a host of your own: docker builder prune"
+}
+
 not_yet() { die "'$1' is not implemented yet (Phase $2, CLAUDE.md §9)"; }
 
 main() {
@@ -1521,7 +1749,8 @@ main() {
     sync)    cmd_sync "$@" ;;
     ssh-auth) cmd_ssh_auth "$@" ;;
     install-docker) cmd_install_docker "$@" ;;
-    update|gc|uninstall|backup|restore) not_yet "$cmd" 3 ;;
+    uninstall) cmd_uninstall "$@" ;;
+    update|gc|backup|restore) not_yet "$cmd" 3 ;;
     *) echo "codespace: unknown command '$cmd'" >&2; usage ;;
   esac
 }
