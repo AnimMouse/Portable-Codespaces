@@ -16,7 +16,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 CONF_DIR="$T/conf"
-mkdir -p "$CONF_DIR/repos/Owner" "$T/bin"
+SECRETS="$CONF_DIR/secrets"
+mkdir -p "$SECRETS" "$T/bin"
 # A `gh` that is logged in, for step 5 of the token order.
 printf '#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo gh-login-token\n' > "$T/bin/gh"
 chmod +x "$T/bin/gh"
@@ -34,15 +35,15 @@ want() {
     [ "$got" = "$3" ] || fail "$2 is '$got', want '$3'"
   fi
 }
-secrets() { printf '%s\n' "$@" > "$CONF_DIR/$F"; chmod 600 "$CONF_DIR/$F"; }
-reset() { rm -f "$CONF_DIR"/*.secrets "$CONF_DIR/secrets" "$CONF_DIR"/repos/*/*.secrets; }
+secrets() { mkdir -p "$(dirname "$SECRETS/$F")"; printf '%s\n' "$@" > "$SECRETS/$F"; chmod 600 "$SECRETS/$F"; }
+reset() { rm -rf "$SECRETS"; mkdir -p "$SECRETS"; }
 stage() { stage_secrets demo "$T/out" "${1:-}" 2>/dev/null; }
 
 # --- Scopes: broadest first, later keys win, the repo file case-insensitive.
 reset
-F=secrets secrets A=1 B=1
-F=repos/Owner/Repo.secrets secrets B=2 C=2
-F=demo.secrets secrets C=3
+F=all secrets A=1 B=1
+F=repos/Owner/Repo secrets B=2 C=2
+F=demo secrets C=3
 stage owner/repo
 want "$T/out" A 1; want "$T/out" B 2; want "$T/out" C 3
 pass=$((pass + 1))
@@ -50,9 +51,32 @@ stage other/repo
 want "$T/out" B 1; want "$T/out" C 3
 pass=$((pass + 1))
 
+# --- The owner level, between all and the repo, matched case-insensitively.
+reset
+F=all secrets A=all B=all C=all D=all
+F=owners/octo-ORG secrets B=owner C=owner D=owner
+F=repos/Octo-Org/thing secrets C=repo D=repo
+F=demo secrets D=name
+stage Octo-Org/Thing
+want "$T/out" A all; want "$T/out" B owner; want "$T/out" C repo; want "$T/out" D name
+pass=$((pass + 1))
+stage octo-org/other
+want "$T/out" B owner; want "$T/out" C owner
+pass=$((pass + 1))
+stage someone-else/thing
+want "$T/out" B all; want "$T/out" C all
+pass=$((pass + 1))
+# A repo really named `all` is a repo, not the owner level.
+reset
+F=owners/o secrets X=owner
+F=repos/o/all secrets X=repo-named-all
+stage o/all; want "$T/out" X repo-named-all
+stage o/other; want "$T/out" X owner
+pass=$((pass + 1))
+
 # --- The token table.
 reset
-F=secrets secrets GH_TOKEN=s-gh
+F=all secrets GH_TOKEN=s-gh
 GH_TOKEN=env-gh GITHUB_TOKEN=env-github stage
 want "$T/out" GH_TOKEN s-gh; want "$T/out" GITHUB_TOKEN -absent
 pass=$((pass + 1))
@@ -60,13 +84,13 @@ pass=$((pass + 1))
 # A secrets GITHUB_TOKEN beats an environment GH_TOKEN, which would
 # otherwise be read first inside.
 reset
-F=secrets secrets GITHUB_TOKEN=s-github
+F=all secrets GITHUB_TOKEN=s-github
 GH_TOKEN=env-gh stage
 want "$T/out" GITHUB_TOKEN s-github; want "$T/out" GH_TOKEN -absent
 pass=$((pass + 1))
 
 reset
-F=secrets secrets GH_TOKEN=s-gh GITHUB_TOKEN=s-github
+F=all secrets GH_TOKEN=s-gh GITHUB_TOKEN=s-github
 stage
 want "$T/out" GH_TOKEN s-gh; want "$T/out" GITHUB_TOKEN s-github
 pass=$((pass + 1))
@@ -79,7 +103,7 @@ pass=$((pass + 1))
 
 # An empty value counts as unset, at every step.
 reset
-F=secrets secrets GH_TOKEN=
+F=all secrets GH_TOKEN=
 GH_TOKEN='' GITHUB_TOKEN=env-github stage
 want "$T/out" GITHUB_TOKEN env-github; want "$T/out" GH_TOKEN -absent
 pass=$((pass + 1))
@@ -96,7 +120,7 @@ pass=$((pass + 1))
 reset
 # The odd value is the point: quotes, $, a backslash and spaces.
 odd='it'\''s $HOME `x` \n "q" a b'
-F=secrets secrets "ODD=$odd" DOTFILES_TOKEN=dot GH_TOKEN=s-gh
+F=all secrets "ODD=$odd" DOTFILES_TOKEN=dot GH_TOKEN=s-gh
 stage
 secrets_sh "$T/out" > "$T/sh"
 ! grep -q DOTFILES_TOKEN "$T/sh" || fail "DOTFILES_TOKEN in ~/.codespace-secrets"
@@ -111,6 +135,35 @@ jq -e 'has("DOTFILES_TOKEN") | not' "$T/json" >/dev/null || fail "DOTFILES_TOKEN
 [ "$(jq -r .GH_TOKEN "$T/json")" = s-gh ] || fail "json token"
 pass=$((pass + 1))
 [ "$(secret_value DOTFILES_TOKEN "$T/out")" = dot ] || fail "DOTFILES_TOKEN not kept for the dotfiles fetch"
+pass=$((pass + 1))
+
+# --- The layout before 2026-12-16, moved once into secrets/.
+rm -rf "$CONF_DIR"; mkdir -p "$CONF_DIR/repos/Owner"
+printf 'OLD=all\n' > "$CONF_DIR/secrets"
+printf 'OLD=repo\n' > "$CONF_DIR/repos/Owner/Repo.secrets"
+printf 'OLD=name\n' > "$CONF_DIR/demo.secrets"
+migrate_secrets 2>/dev/null
+[ -d "$SECRETS" ] || fail "migration: no secrets/ folder"
+[ "$(cat "$SECRETS/all")" = OLD=all ] || fail "migration: secrets/all"
+[ "$(cat "$SECRETS/repos/Owner/Repo")" = OLD=repo ] || fail "migration: repos"
+[ "$(cat "$SECRETS/demo")" = OLD=name ] || fail "migration: <name>"
+[ ! -e "$CONF_DIR/repos" ] && [ ! -e "$CONF_DIR/demo.secrets" ] || fail "migration: old files left"
+[ "$(stat -c %a "$SECRETS")" = 700 ] && [ "$(stat -c %a "$SECRETS/all")" = 600 ] || fail "migration: permissions"
+migrate_secrets 2>/dev/null
+[ "$(cat "$SECRETS/all")" = OLD=all ] || fail "migration: a second run changed something"
+pass=$((pass + 1))
+# Never over a file already there.
+printf 'NEW=1\n' > "$CONF_DIR/demo.secrets"
+migrate_secrets 2>/dev/null
+[ "$(cat "$SECRETS/demo")" = OLD=name ] && [ -e "$CONF_DIR/demo.secrets" ] || fail "migration overwrote secrets/demo"
+rm -f "$CONF_DIR/demo.secrets"
+pass=$((pass + 1))
+
+# --- Codespace names that would land on another scope's file.
+for n in all owners repos refs; do
+  if (validate_name "$n") 2>/dev/null; then fail "name $n accepted"; fi
+done
+(validate_name allowed-name) || fail "an ordinary name refused"
 pass=$((pass + 1))
 
 # --- repo_key: a file path, so only plain segments.

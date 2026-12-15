@@ -137,6 +137,14 @@ an alias of `list`. isak-platform's `post-create.sh` failed on the user's
 server with `env: 'node'` but passed in the dev container; cause unknown,
 waiting on the full log.
 
+## Secrets folder and owner scope (2026-12-16)
+
+All secrets under `.portable-codespaces/secrets/`: `all`, `owners/<owner>`
+(new), `repos/<owner>/<repo>`, `<name>`; `all`, `owners` and `repos` are
+reserved names; the old layout migrates once. `tests/secrets.sh` covers
+the order, case-insensitive matching, a repo named `all`, the migration
+and the reserved names; run live in the dev container.
+
 ## Then
 
 - `install-docker` (2026-12-15): built, run in a fresh `ubuntu:26.04`

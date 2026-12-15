@@ -126,11 +126,24 @@ cd ~ && rm -rf /root/portable-codespaces
    landing in your shell history:
 
    ```bash
-   ( umask 077; read -rsp 'PAT: ' t; echo; printf 'GH_TOKEN=%s\n' "$t" > .portable-codespaces/secrets )
+   ( umask 077; mkdir -p .portable-codespaces/secrets
+     read -rsp 'PAT: ' t; echo; printf 'GH_TOKEN=%s\n' "$t" > .portable-codespaces/secrets/all )
    ```
 
-   Other secrets go in the same file as `KEY=value` lines; per-repo and
-   per-codespace files are described at the end of `config.example`.
+   Every secret lives under `.portable-codespaces/secrets/`, as `KEY=value`
+   lines, merged broadest first like Codespaces secrets:
+
+   | File | Applies to |
+   |---|---|
+   | `secrets/all` | every codespace |
+   | `secrets/owners/<owner>` | every codespace of that org or user |
+   | `secrets/repos/<owner>/<repo>` | every codespace of that repo |
+   | `secrets/<name>` | one codespace |
+
+   Being one folder, it takes one rule to keep tools away from it, for
+   example `Read(.portable-codespaces/secrets/**)` under `deny` in Claude
+   Code's permissions. Files from the older layout are moved in
+   automatically.
 
 6. Set up (one sudo prompt, to make code-server immutable), then start a
    codespace (the first build takes a few minutes):

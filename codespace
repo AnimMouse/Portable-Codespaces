@@ -363,6 +363,10 @@ validate_name() {
   # A codespace called refs would mount its own workspace over
   # /workspaces/refs and hide every reference repo from itself.
   [ "$n" != refs ] || die "'refs' is reserved for /workspaces/refs; for a repo really named refs, pick another name: codespace up owner/refs --name refs-upstream"
+  # secrets/<name> sits next to secrets/all, owners/ and repos/.
+  case "$n" in
+    all|owners|repos) die "'$n' is reserved, as secrets/$n holds other secrets; pick another name: codespace up owner/$n --name $n-repo" ;;
+  esac
 }
 
 slugify() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//; s/-*$//'; }
@@ -556,13 +560,60 @@ codespace_repo_key() {
   repo_key "$src"
 }
 
-# GitHub names are case-insensitive, so the file is too: a/B finds
-# repos/A/b.secrets.
-repo_secrets_file() {
-  local key=$1
-  [ -n "$key" ] && [ -d "$CONF_DIR/repos" ] || return 0
-  find "$CONF_DIR/repos" -mindepth 2 -maxdepth 2 -type f -ipath "$CONF_DIR/repos/$key.secrets" 2>/dev/null | head -n 1
+# All secrets live under one folder, so one permission rule (or one chmod)
+# covers them all (the user's layout, 2026-12-16):
+#   secrets/all                     every codespace
+#   secrets/owners/<owner>          every codespace of that owner (org or user)
+#   secrets/repos/<owner>/<repo>    every codespace of that repo
+#   secrets/<name>                  one codespace
+# Owners get their own folder because a repo may really be named `all`.
+SECRETS="$CONF_DIR/secrets"
+
+# A scope's file under $SECRETS, matched case-insensitively as GitHub names
+# are: owners/Octo-Org finds owners/octo-org.
+secrets_scope_file() {
+  local rel=$1 depth
+  [ -n "$rel" ] || return 0
+  depth=$(( $(tr -cd / <<< "$rel" | wc -c) + 1 ))
+  [ -d "$SECRETS" ] || return 0
+  find "$SECRETS" -mindepth "$depth" -maxdepth "$depth" -type f -ipath "$SECRETS/$rel" 2>/dev/null | head -n 1
 }
+
+# The layout before 2026-12-16 kept a `secrets` file, repos/<o>/<r>.secrets
+# and <name>.secrets in .portable-codespaces/. Moved once into the folder,
+# never overwriting anything already there, and only names are printed.
+migrate_secrets() {
+  local f dest moved=0 parking="$CONF_DIR/.secrets-file-moving"
+  # An interrupted move leaves the old file parked here.
+  if [ -f "$CONF_DIR/secrets" ] || [ -f "$parking" ]; then
+    [ ! -f "$CONF_DIR/secrets" ] || mv "$CONF_DIR/secrets" "$parking"
+    mkdir -p "$SECRETS"
+    if [ -e "$SECRETS/all" ]; then
+      warn "kept the old secrets file as $parking: secrets/all already exists; merge them by hand"
+    else
+      mv "$parking" "$SECRETS/all"; moved=1
+    fi
+  fi
+  for f in "$CONF_DIR"/repos/*/*.secrets; do
+    [ -f "$f" ] || continue
+    dest="$SECRETS/repos/$(basename "$(dirname "$f")")/$(basename "$f" .secrets)"
+    if [ -e "$dest" ]; then warn "kept $f: ${dest#"$CONF_DIR"/} already exists"; continue; fi
+    mkdir -p "$(dirname "$dest")"; mv "$f" "$dest"; moved=1
+  done
+  rmdir "$CONF_DIR"/repos/* "$CONF_DIR/repos" 2>/dev/null || true
+  for f in "$CONF_DIR"/*.secrets; do
+    [ -f "$f" ] || continue
+    dest="$SECRETS/$(basename "$f" .secrets)"
+    if [ -e "$dest" ]; then warn "kept $f: ${dest#"$CONF_DIR"/} already exists"; continue; fi
+    mkdir -p "$SECRETS"; mv "$f" "$dest"; moved=1
+  done
+  [ "$moved" = 1 ] || return 0
+  chmod 700 "$SECRETS"
+  find "$SECRETS" -type d -exec chmod 700 {} + 
+  find "$SECRETS" -type f -exec chmod 600 {} +
+  note "moved your secrets files into .portable-codespaces/secrets/ (secrets/all, secrets/repos/<owner>/<repo>, secrets/<name>)"
+}
+
 
 # A KEY's value in a merged secrets file, or failure if the key is absent.
 secret_value() {
@@ -572,9 +623,10 @@ secret_value() {
 
 # KEY=value lines, like Codespaces secrets, broadest first, later keys
 # winning (CLAUDE.md §3):
-#   secrets                        every codespace
-#   repos/<owner>/<repo>.secrets   every codespace of that repo
-#   <name>.secrets                 this codespace only
+#   secrets/all                    every codespace
+#   secrets/owners/<owner>         every codespace of that owner
+#   secrets/repos/<owner>/<repo>   every codespace of that repo
+#   secrets/<name>                 this codespace only
 # Then the GitHub token(s), each under the name it was given (the
 # Sprites-Codespaces table, adopted 2026-12-14):
 #   1. GH_TOKEN in the secrets       -> GH_TOKEN
@@ -588,13 +640,16 @@ secret_value() {
 # Prints which files and which names were used, never a value.
 stage_secrets() {
   local name=$1 out=$2 key=${3:-} f used=""
-  local -a files=("$CONF_DIR/secrets")
-  f=$(repo_secrets_file "$key"); [ -z "$f" ] || files+=("$f")
-  files+=("$CONF_DIR/$name.secrets")
+  local -a files=("$SECRETS/all")
+  if [ -n "$key" ]; then
+    f=$(secrets_scope_file "owners/${key%%/*}"); [ -z "$f" ] || files+=("$f")
+    f=$(secrets_scope_file "repos/$key"); [ -z "$f" ] || files+=("$f")
+  fi
+  files+=("$SECRETS/$name")
   : > "$out"; chmod 600 "$out"
   for f in "${files[@]}"; do
     [ -r "$f" ] || continue
-    used="$used ${f#"$ROOT"/}"
+    used="$used ${f#"$SECRETS"/}"
     case "$(stat -c %a "$f")" in
       600|400) ;;
       *) warn "$f is readable by others; chmod 600 it" ;;
@@ -604,7 +659,7 @@ stage_secrets() {
   awk -F= '{ v[$1] = $0; if (!($1 in seen)) { seen[$1]; order[++n] = $1 } }
            END { for (i = 1; i <= n; i++) print v[order[i]] }' "$out" > "$out.tmp"
   mv "$out.tmp" "$out"; chmod 600 "$out"
-  note "secrets from:${used:- (none)}${key:+ (repo $key)}"
+  note "secrets from secrets/:${used:- (none)}${key:+ (repo $key)}"
 
   local s_gh s_github gh_tok="" from_gh="" from_github=""
   s_gh=$(secret_value GH_TOKEN "$out" || true)
@@ -1885,6 +1940,7 @@ main() {
     -h|--help|help) usage 0 ;;
   esac
   load_config
+  migrate_secrets
   # Not as root: the devcontainer CLI cannot give the container user uid 0,
   # so everything made here (checkouts, the dotfiles snapshot, the ssh-auth
   # socket) would belong to someone the editor is not. Cleaning up a root

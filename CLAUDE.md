@@ -123,11 +123,20 @@ Carried over from the NixOS sibling §8:
   the editor (`ssh-auth`'s relay is the one host-side process, §3 below).
 
 ### GitHub auth: PAT and secrets files (the Sprites model)
-- Secrets come in three scopes, merged broadest first, with the narrower
-  scope winning key by key:
-  1. `secrets`
-  2. `repos/<owner>/<repo>.secrets`
-  3. `<name>.secrets`
+- Secrets come in four scopes, all under one folder,
+  `.portable-codespaces/secrets/` (the user's layout, 2026-12-16, so one
+  permission rule covers every secret), merged broadest first, with the
+  narrower scope winning key by key:
+  1. `secrets/all`
+  2. `secrets/owners/<owner>`: every repo of that org or user. Its own folder,
+     not `repos/<owner>/all`, because a repo may really be named `all`
+  3. `secrets/repos/<owner>/<repo>`
+  4. `secrets/<name>`
+
+  Owner and repo match case-insensitively. `all`, `owners` and `repos` are
+  reserved codespace names, as `refs` is. The older layout (a `secrets`
+  file, `repos/<o>/<r>.secrets`, `<name>.secrets`) is moved in once by
+  `migrate_secrets`, never over an existing file.
 - GitHub tokens keep the name they were given (the Sprites-Codespaces table,
   adopted by the user 2026-12-14, replacing "one token under both names"):
   1. `GH_TOKEN` in the secrets → `GH_TOKEN`
@@ -431,7 +440,8 @@ At run time, inside the same folder:
 apps/<tool>/<version>/       Scoop area; code-server versions immutable (chattr +i)
 apps/<tool>/current          symlink to the active version
 bin/                         shims
-.portable-codespaces/        config, secrets, repos/<owner>/<repo>.secrets, <name>.secrets (0600)
+.portable-codespaces/        config, and secrets/{all, owners/<owner>, repos/<owner>/<repo>, <name>}
+                             (folder 0700, files 0600)
 data/workspaces/<name>/      checkouts; only this is bind-mounted, at /workspaces/<name>
 data/refs/                   mounted at /workspaces/refs in every container (NixOS sibling;
                              CONTAINER_REFS=0 turns it off); shared and writable by all

@@ -114,11 +114,16 @@
 #APT_MIRROR=
 
 # --- Secrets -------------------------------------------------------------------
-# Not here: KEY=value lines in files next to this one (chmod 600), merged
-# broadest first, later keys winning, as Codespaces secrets:
-#   secrets                        every codespace
-#   repos/<owner>/<repo>.secrets   every codespace of that repo
-#   <name>.secrets                 one codespace
+# Not here: KEY=value lines in files under secrets/ next to this one, all
+# in one folder (0700, files 0600) so one permission rule can keep tools
+# away from them. Merged broadest first, later keys winning, as Codespaces
+# secrets:
+#   secrets/all                    every codespace
+#   secrets/owners/<owner>         every codespace of that owner (org or user)
+#   secrets/repos/<owner>/<repo>   every codespace of that repo
+#   secrets/<name>                 one codespace
+# Owner and repo are matched ignoring case, as on GitHub. The codespace
+# names all, owners and repos are reserved for this reason.
 # GH_TOKEN or GITHUB_TOKEN there is what git and gh use inside (a PAT);
 # without one, this host's environment, then `gh auth token`, are tried.
 # DOTFILES_TOKEN is used only to fetch the dotfiles and never reaches a
