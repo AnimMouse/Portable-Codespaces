@@ -158,6 +158,13 @@ Carried over from the NixOS sibling §8:
   The socket works because the container user has the host user's uid
   (§8). Commits are signed through the agent; after a host reboot, `up`
   warns until `ssh-auth` runs again.
+- `COMMIT_SIGNING` (the user, 2026-12-15): `auto` (default) signs once
+  `ssh-auth` has given a key; `require` sets signing at create, so a commit
+  fails until `ssh-auth` rather than going unsigned (`--no-gpg-sign` still
+  skips it once, and a user's own config could turn it off); `off` never
+  signs. Signing runs through `lib/git-sign-codespace` as `gpg.ssh.program`,
+  which turns git's cryptic "no key" or agent errors into "run codespace
+  ssh-auth <name>" and otherwise execs `ssh-keygen`.
 - Private repos are cloned on the host with the codespace's token, offered
   to github.com through `GIT_CONFIG_*` for that one command, never written
   into the checkout.

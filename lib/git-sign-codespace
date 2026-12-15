@@ -1,0 +1,21 @@
+#!/bin/sh
+# git-sign-codespace — git's gpg.ssh.program inside a codespace, set by
+# container-setup whenever commit signing is on.
+#
+# Signing goes through the agent `codespace ssh-auth` puts at
+# /opt/codespace-ssh. When there is no key yet (COMMIT_SIGNING=require before
+# any ssh-auth), or the agent is gone (a host reboot, a closed `ssh -A`
+# session), git's own error is "Couldn't load public key" or an ssh-keygen
+# agent error. This says what to do instead. Everything else, verifying
+# included, goes straight to ssh-keygen.
+
+case " $* " in
+  *" -Y sign "*)
+    if [ ! -s /opt/codespace-ssh/signing.pub ] \
+       || ! SSH_AUTH_SOCK=/opt/codespace-ssh/agent.sock ssh-add -l >/dev/null 2>&1; then
+      name=$(cat /etc/portable-codespaces-name 2>/dev/null || echo "<name>")
+      echo "commit signing is required in this codespace, but it has no key: on the server, run ./codespace ssh-auth $name (or commit with --no-gpg-sign to skip it once)" >&2
+      exit 1
+    fi ;;
+esac
+exec ssh-keygen "$@"

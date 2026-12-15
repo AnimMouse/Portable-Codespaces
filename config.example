@@ -96,6 +96,13 @@
 # both are there, SSH_KEY's .pub picks which forwarded key signs.
 #SSH_KEY=$HOME/.ssh/id_ed25519
 
+# Commit signing in codespaces. auto: once ssh-auth has given a codespace a
+# key, its commits are signed. require: signed from the start, so a commit
+# fails, saying to run ssh-auth, instead of going unsigned (git commit
+# --no-gpg-sign still skips it once). off: never, even after ssh-auth (which
+# then only serves ssh). Applied on up and sync.
+#COMMIT_SIGNING=auto
+
 #TIMEZONE=Asia/Manila
 
 # Where apt inside codespaces downloads from. Blank (the default): this

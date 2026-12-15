@@ -157,6 +157,9 @@ cd ~ && rm -rf /root/portable-codespaces
    cd ~/portable-codespaces && ./codespace ssh-auth <name>
    ```
 
+   With `COMMIT_SIGNING=require` in the config, commits in a codespace fail
+   until you do, saying so, instead of quietly going unsigned.
+
 ### Day to day
 
 | | |

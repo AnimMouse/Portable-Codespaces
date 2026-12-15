@@ -6,7 +6,9 @@
 #
 #   <dir>/secrets.sh                 export lines, written to the user's
 #                                    ~/.codespace-secrets (0600)
-#   <dir>/config.sh                  GIT_NAME, GIT_EMAIL, TIMEZONE, SIGNING
+#   <dir>/config.sh                  GIT_NAME, GIT_EMAIL, TIMEZONE, SIGNING,
+#                                    CODESPACE_NAME
+#   <dir>/git-sign-codespace         installed to /usr/local/bin
 #   <dir>/git-credential-codespace   installed to /usr/local/bin
 #
 # POSIX sh, because the image may have no bash. Secret values are only ever
@@ -86,13 +88,18 @@ git config --system init.defaultBranch main
 
 # Commit signing through the agent `codespace ssh-auth` provides. The .pub
 # sits next to the agent's socket; the private key never enters here.
+# Signing goes through git-sign-codespace, which says what to do when there
+# is no key or the agent is gone, rather than git's own cryptic error.
+install -m 0755 "$dir/git-sign-codespace" /usr/local/bin/git-sign-codespace
+printf '%s\n' "${CODESPACE_NAME:-}" > /etc/portable-codespaces-name
 if [ "${SIGNING:-0}" = 1 ]; then
   git config --system gpg.format ssh
   git config --system user.signingkey /opt/codespace-ssh/signing.pub
+  git config --system gpg.ssh.program /usr/local/bin/git-sign-codespace
   git config --system commit.gpgsign true
   git config --system tag.gpgsign true
 else
-  for k in gpg.format user.signingkey commit.gpgsign tag.gpgsign; do
+  for k in gpg.format user.signingkey gpg.ssh.program commit.gpgsign tag.gpgsign; do
     git config --system --unset-all "$k" 2>/dev/null || true
   done
 fi

@@ -89,6 +89,7 @@ load_config() {
   AUTOSTART="${AUTOSTART:-0}"
   ALLOW_HOST_ACCESS="${ALLOW_HOST_ACCESS:-0}"
   CONTAINER_REFS="${CONTAINER_REFS:-1}"
+  COMMIT_SIGNING="${COMMIT_SIGNING:-auto}"
   UNSAFE_NO_CAPS="${UNSAFE_NO_CAPS:-0}"
   DEFAULT_IMAGE="${DEFAULT_IMAGE:-mcr.microsoft.com/devcontainers/base:ubuntu26.04}"
 
@@ -107,6 +108,7 @@ load_config() {
   esac
   case "$ALLOW_HOST_ACCESS" in 0|1) ;; *) die "ALLOW_HOST_ACCESS must be 0 or 1" ;; esac
   case "$CONTAINER_REFS" in 0|1) ;; *) die "CONTAINER_REFS must be 0 or 1" ;; esac
+  case "$COMMIT_SIGNING" in auto|require|off) ;; *) die "COMMIT_SIGNING must be auto, require or off" ;; esac
   # Written into a profile script inside every codespace.
   [[ "${TIMEZONE:-}" =~ ^[A-Za-z0-9_+/-]*$ ]] || die "TIMEZONE must look like Asia/Manila, not '$TIMEZONE'"
   case "$UNSAFE_NO_CAPS" in
@@ -666,15 +668,21 @@ stage_identity() {
   secrets_json "$STAGE/merged" > "$STAGE/secrets.json"
   mkdir -m 700 "$STAGE/in"
   secrets_sh "$STAGE/merged" > "$STAGE/in/secrets.sh"
+  # COMMIT_SIGNING: auto signs once ssh-auth has given a key; require signs
+  # from the start, so a commit fails until then rather than going unsigned;
+  # off never signs.
   local signing=0
-  [ -s "$STATE/$name/ssh/signing.pub" ] && signing=1
+  case "$COMMIT_SIGNING" in
+    require) signing=1 ;;
+    auto) [ ! -s "$STATE/$name/ssh/signing.pub" ] || signing=1 ;;
+  esac
   resolve_apt_mirror
   {
-    printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\n' \
-      "${GIT_NAME:-}" "${GIT_EMAIL:-}" "${TIMEZONE:-}" "$signing"
+    printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\nCODESPACE_NAME=%q\n' \
+      "${GIT_NAME:-}" "${GIT_EMAIL:-}" "${TIMEZONE:-}" "$signing" "$name"
     printf 'APT_MAIN=%q\nAPT_SECURITY=%q\n' "$APT_MAIN" "$APT_SECURITY"
   } > "$STAGE/in/config.sh"
-  cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$STAGE/in/"
+  cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$LIB/git-sign-codespace" "$STAGE/in/"
 }
 
 # Streams the staged files into the container as a tar on stdin, so no value
@@ -1129,8 +1137,10 @@ bring_up() {
   check_uid "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
   record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
-  if [ -s "$(ssh_dir "$name")/signing.pub" ] && ! agent_alive "$name"; then
+  if [ -s "$(ssh_dir "$name")/signing.pub" ] && [ "$COMMIT_SIGNING" != off ] && ! agent_alive "$name"; then
     warn "commits in $name are signed, but its agent is gone: codespace ssh-auth $name before committing"
+  elif [ "$COMMIT_SIGNING" = require ] && [ ! -s "$(ssh_dir "$name")/signing.pub" ]; then
+    note "COMMIT_SIGNING=require: commits in $name fail until codespace ssh-auth $name"
   fi
   start_editor "$name"
   touch_used "$name"
