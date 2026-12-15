@@ -93,7 +93,7 @@ cd ~ && rm -rf /root/portable-codespaces
    ```
 
    On a server that already runs Docker, skip it and install only the
-   others: `sudo apt-get install -y curl xz-utils jq iproute2 e2fsprogs socat`.
+   others: `sudo apt-get install -y curl xz-utils jq iproute2 e2fsprogs socat python3`.
 
 3. Check that the caps can be enforced, then make the config:
 
@@ -165,19 +165,30 @@ cd ~ && rm -rf /root/portable-codespaces
 
 8. Open **http://localhost:9001/** in your browser.
 
-9. Optional: in that `ssh -A` session, give the codespace your agent, for
-   ssh and signed commits (your key never touches the server):
+9. Optional: in that `ssh -A` session, turn on signed commits for every
+   codespace on the server, running or not yet made (your key never touches
+   the server):
 
    ```bash
-   cd ~/portable-codespaces && ./codespace ssh-auth <name>    # or --all, for every running one
+   cd ~/portable-codespaces && ./codespace ssh-auth
    ```
 
+   A signing service on the server signs each commit through your agent and
+   hands the codespace only the signature. No codespace ever gets the agent
+   itself, which could also log in to GitHub as you, so there is no `ssh`
+   with your key inside a codespace; git reaches GitHub over https with the
+   token, `git@github.com:` remotes included. Signing works while that
+   `ssh -A` session is open; after reconnecting, run `ssh-auth` again.
+
    Without `ssh -A`, it uses `SSH_KEY` from the config instead: a key on the
-   server, unlocked once (one passphrase prompt, even with `--all`) into an
-   agent that lasts until the server reboots.
+   server, unlocked once (one passphrase prompt) into an agent that lasts
+   until the server reboots. On a shared production server, prefer
+   forwarding: root there could read the key file and the agent's memory.
 
    With `COMMIT_SIGNING=require` in the config, commits in a codespace fail
-   until you do, saying so, instead of quietly going unsigned.
+   until you do, saying so, instead of quietly going unsigned. A codespace
+   made before 2026-12-16 needs `./codespace rebuild <name>` once to sign
+   (the checkout is kept).
 
 ### Day to day
 
@@ -188,7 +199,7 @@ cd ~ && rm -rf /root/portable-codespaces
 | `./codespace down <name>` | stop it; the container is kept |
 | `./codespace down --all` | stop every running codespace, e.g. before `sudo poweroff` (save your files first: whatever runs in a terminal is killed) |
 | `./codespace sync <name>` | push changed secrets or config into it |
-| `./codespace ssh-auth --all` | ssh and commit signing in every running codespace (after a reboot: `up` them, then this) |
+| `./codespace ssh-auth` | commit signing in every codespace, from an `ssh -A` session (again after a reboot or a new session) |
 | `./codespace shell <name>` | a terminal in it, from the server |
 | `./codespace status [name]` | caps, disk, usage, editor health |
 | `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |
@@ -279,7 +290,7 @@ cd ~ && rm -rf ~/portable-codespaces
 
 It removes only what it made: the codespaces' containers and volumes, the
 `vsc-*` images and the base images it pulled, its network, the caps, the
-ssh-auth agents and code-server's immutable bit. Images and containers that
+signing service, the ssh-auth agent and code-server's immutable bit. Images and containers that
 were there before, or that anything else uses, are left alone. If
 `install-docker` added Docker, it asks whether to remove that too. It
 leaves the folder itself, and first names any checkout with work that is

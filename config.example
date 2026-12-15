@@ -89,18 +89,19 @@
 #DOTFILES_REPOSITORY=owner/dotfiles
 #DOTFILES_INSTALL_COMMAND=install.sh
 
-# `codespace ssh-auth <name>`: ssh and commit signing inside a codespace.
-# Connect with `ssh -A` and your PC's agent is relayed in (needs socat; the
+# `codespace ssh-auth`: commit signing in every codespace. A service on this
+# host signs through your agent and gives codespaces only the signature,
+# never the agent. Connect with `ssh -A` and your PC's agent is used (the
 # key never touches this server). Without a forwarded agent, this key on the
 # server is unlocked into an agent here instead; a passphrase is fine. When
 # both are there, SSH_KEY's .pub picks which forwarded key signs.
 #SSH_KEY=$HOME/.ssh/id_ed25519
 
-# Commit signing in codespaces. auto: once ssh-auth has given a codespace a
-# key, its commits are signed. require: signed from the start, so a commit
+# Commit signing in codespaces. auto: once ssh-auth has chosen a key on this
+# host, commits are signed. require: signed from the start, so a commit
 # fails, saying to run ssh-auth, instead of going unsigned (git commit
-# --no-gpg-sign still skips it once). off: never, even after ssh-auth (which
-# then only serves ssh). Applied on up and sync.
+# --no-gpg-sign still skips it once). off: never, and the signing service is
+# not started. Applied on up, sync and ssh-auth.
 #COMMIT_SIGNING=auto
 
 #TIMEZONE=Asia/Manila

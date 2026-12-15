@@ -10,19 +10,21 @@ was verified, and what is open.
 |---|---|
 | 1 — Foundation (host mode, caps, wrapper, lifecycle) | **Done.** Verified on real x86_64 and arm64 VMs. Pi and a production VPS still to run |
 | 2 — Identity (secrets, token, dotfiles, ssh-auth, sync) | **Done.** Verified by the user on their DigitalOcean droplet |
-| 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; **`backup`/`restore` and `gc` next** |
+| 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; `backup`/`restore` and `gc` still to do |
+| GitHub App (from the NixOS sibling) | Agreed 2026-12-16. Step 1, **commit signing on the host, built**; step 2, the token broker, **next**; step 3, parity (extra repos, read-only, revocation) |
 | Isolated mode | Deferred until there is a use case (CLAUDE.md §9) |
 
-Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace lib/*
-tests/*.sh`, `tests/wrapper.sh` (50 cases), `tests/secrets.sh` (20),
+Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace
+$(ls lib/* | grep -v '\.py$') tests/*.sh`, `python3 -m py_compile lib/*.py`,
+`tests/wrapper.sh` (51 cases), `tests/secrets.sh` (20),
 `tests/apt.sh` (8). None needs Docker.
 
 ## What exists
 
 **Commands:** `setup`, `install-docker`, `up` (repo, name, `--name`,
 `--config`), `new`, `rebuild`, `down` (`--all`), `rm` (`--repo`), `list`/`ls`,
-`shell` (`-- cmd`), `logs`, `status`, `tunnel`, `sync`, `ssh-auth`
-(`--all`), `update`, `uninstall` (`--yes`). Stubbed: `gc`, `backup`,
+`shell` (`-- cmd`), `logs`, `status`, `tunnel`, `sync`, `ssh-auth`,
+`update`, `uninstall` (`--yes`). Stubbed: `gc`, `backup`,
 `restore`.
 
 **Production safety (CLAUDE.md §5):** one slice for all codespaces with CPU,
@@ -42,8 +44,12 @@ before".
 - A credential helper answers for github.com only.
 - Private clones run on the host with the token, never written into the
   checkout.
-- `ssh-auth`: a forwarded agent, or `SSH_KEY` unlocked once into a shared
-  agent, relayed per codespace. `--all` does every running one.
+- Commit signing on the host (2026-12-16, from the NixOS sibling):
+  `lib/git-sign-service.py` under socat signs for every codespace and
+  returns only the signature; no codespace holds an agent any more.
+  `ssh-auth` (no name) points it at a forwarded agent, or `SSH_KEY`
+  unlocked once into a shared agent. `git@github.com:` remotes go over
+  https inside codespaces.
 - `COMMIT_SIGNING=auto|require|off`, with a clear "run ssh-auth" error from
   `lib/git-sign-codespace`.
 - The environment sets identity, signing, auth and `init.defaultBranch
@@ -67,7 +73,7 @@ before".
 | DigitalOcean x86_64 VM (2026-12-04) | Phase 1 end to end; caps measured under load; reboot |
 | Oracle arm64 VM (2026-12-13) | Phase 1 again with the arm64 tools; combined CPU cap across two codespaces |
 | The user's DigitalOcean droplet (2026-12-15) | Phase 2: real PAT, private clone, `git push`, dotfiles, `ssh -A` signing |
-| This dev container (`UNSAFE_NO_CAPS=1`, no systemd) | everything except the caps: `--config`, refs, apt mirror, failed `up`, `down --all`, `list`, `COMMIT_SIGNING`, `ssh-auth --all` in both modes, the secrets folder and migration, `uninstall` next to a production stand-in |
+| This dev container (`UNSAFE_NO_CAPS=1`, no systemd) | everything except the caps: `--config`, refs, apt mirror, failed `up`, `down --all`, `list`, `COMMIT_SIGNING`, the signing service (both modes, commit and tag verified, 503 with no agent, service restart, auto turning on, the read-only mount, the container identified in the log), the secrets folder and migration, `uninstall` next to a production stand-in |
 | Throwaway containers and clones | `install-docker` (fresh `ubuntu:26.04`), the Docker offer in `uninstall`, `update` (a clone with its own origin, a real manifest bump) |
 
 ## Not yet verified
@@ -81,8 +87,11 @@ before".
   revert`) has never run with systemd.
 - **`APT_MIRROR` auto-detection on a real provider's mirror**
   (DigitalOcean, Oracle). Their layouts are only in `tests/apt.sh`.
-- **`COMMIT_SIGNING`, `ssh-auth --all` and the secrets migration on the
-  user's server.** They arrive with the next `codespace update` there.
+- **`COMMIT_SIGNING`, the signing service and the secrets migration on the
+  user's server**, with a real forwarded agent from Windows and "Verified"
+  on GitHub. They arrive with the next `codespace update` there.
+- **A codespace made before the signing service**: `up` and `ssh-auth`
+  should name it for `rebuild`; not exercised (no old container here).
 
 ## Open questions and issues
 
@@ -117,8 +126,14 @@ before".
   - `/workspaces/refs` with `CONTAINER_REFS`;
   - `list` in the NixOS format;
   - the environment owns git config, not dotfiles.
-- **2026-12-16:** all secrets in one folder, with an owner scope
-  (`owners/`, not `repos/<owner>/all`, as a repo may be named `all`).
+- **2026-12-16:**
+  - all secrets in one folder, with an owner scope (`owners/`, not
+    `repos/<owner>/all`, as a repo may be named `all`);
+  - the GitHub App broker is in scope after all (tired of a PAT per
+    codespace), signing service first;
+  - forwarding stays the way to give a key, but to the host's signing
+    service, never into codespaces; a serverless (Cloudflare Worker) signer
+    was considered and dropped.
 
 ## The user's dotfiles
 
@@ -135,5 +150,6 @@ siblings' own sessions: drop the dotfiles setting, and add
   config.
 - In existing codespaces, `rm ~/.config/git/local` (or `rebuild`), then
   `codespace sync <name>` for the default branch and signing settings.
-- After a reboot: `up` the codespaces, then `ssh-auth --all` from an `ssh -A`
-  session.
+- Every existing codespace needs `codespace rebuild <name>` once to sign
+  (the checkout is kept); `ssh-auth` stops the old relays.
+- After a reboot or a new `ssh -A` session: `codespace ssh-auth` (no name).

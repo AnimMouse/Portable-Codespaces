@@ -120,7 +120,8 @@ Carried over from the NixOS sibling §8:
   `--publish 127.0.0.1:<port>:13370` itself** (decided in Phase 1). code-server
   listens on 13370 inside the container. `up` checks afterwards that this is
   the container's only published port. No socat, no host-side process for
-  the editor (`ssh-auth`'s relay is the one host-side process, §3 below).
+  the editor (the commit signing service is the one host-side process, §3
+  below).
 
 ### GitHub auth: PAT and secrets files (the Sprites model)
 - Secrets come in four scopes, all under one folder,
@@ -154,37 +155,61 @@ Carried over from the NixOS sibling §8:
   `GH_TOKEN`, else `GITHUB_TOKEN`. It reads `~/.codespace-secrets` before the
   environment, so a process started before a `sync` gets the new token.
 - `DOTFILES_TOKEN` is stored but never exported.
-- `codespace ssh-auth` gives a codespace an agent, for ssh and commit
-  signing (the user chose both ways, 2026-12-14):
-  - **forwarded**: with `ssh -A` and a key in the PC's agent, `socat` on the
-    host relays it. The key never touches the server; it works while that
-    session is open.
+- **Commits are signed on the host; no codespace ever holds an agent**
+  (the NixOS sibling's signing service, ported 2026-12-16 at the user's
+  request). An ssh-agent cannot tell signing a commit from logging in to
+  GitHub, so a codespace that could reach one could push anywhere the key
+  can. `lib/git-sign-service.py` signs instead: one handler per connection
+  on `data/signing/sign.sock`, under `socat UNIX-LISTEN:…,fork
+  EXEC:…,nofork` (`nofork` hands it the connection itself, so its peer
+  credentials name the calling container, which the log records). It
+  always signs in namespace `git` with the key `ssh-auth` chose, whatever
+  the client asks, and returns only the signature, which cannot be used to
+  log in. `data/signing/` (the socket and the `.pub`) is mounted
+  **read-only** into every codespace at `/opt/codespace-signing` by the
+  wrapper, a directory so a restarted service is seen; the socket works
+  because the container user has the host user's uid (§8). `up` and
+  `ssh-auth` start the service (setsid, gone at reboot, as nothing of ours
+  starts at boot); `uninstall` stops it.
+- `codespace ssh-auth` (no name: it serves every codespace, running or not
+  yet made) chooses the agent the service signs with (both ways, the
+  user's choice 2026-12-14), as the symlink `data/ssh-agent/source.sock`
+  and `signing.pub`, read per request:
+  - **forwarded**: with `ssh -A` and a key in the PC's agent. The key never
+    touches the server; it works while that session is open. The one to use
+    on a shared production host.
   - **`SSH_KEY`**: otherwise, a key on the server is unlocked into **one
-    shared** `ssh-agent` on the host (`data/ssh-agent/`, outside
-    `data/state/` so `list` never sees it). The decrypted key lives only in
-    its memory; a later `ssh-auth` reuses it without asking again.
+    shared** `ssh-agent` on the host (`data/ssh-agent/`, never mounted,
+    outside `data/state/` so `list` never sees it). The decrypted key lives
+    only in its memory; a later `ssh-auth` reuses it without asking again.
 
-  Each codespace gets its own `socat` relay to the forwarded agent or the
-  shared one, so `rm` stops only its own. `ssh-auth --all` (2026-12-15) does
-  every running codespace with the `ssh-auth` mount in one go, one
-  passphrase prompt at most, and names the ones it skips.
-
-  Either way only the agent's socket and the `.pub` are mounted into the
-  container (`/opt/codespace-ssh`), and the private key never enters it.
-  The socket works because the container user has the host user's uid
-  (§8). Commits are signed through the agent; after a host reboot, `up`
-  warns until `ssh-auth` runs again.
+  The price: no `ssh` with your key inside a codespace. git reaches GitHub
+  over https with the token, and `git@github.com:` remotes are rewritten to
+  https at system level in the container. The per-codespace relays and the
+  `/opt/codespace-ssh` mount from before are gone; `ssh-auth` stops any
+  relay still running, and a codespace made before needs `rebuild` to sign
+  (`up`, `ssh-auth` and the client say so).
 - `COMMIT_SIGNING` (the user, 2026-12-15): `auto` (default) signs once
-  `ssh-auth` has given a key; `require` sets signing at create, so a commit
-  fails until `ssh-auth` rather than going unsigned (`--no-gpg-sign` still
-  skips it once, and a user's own config could turn it off); `off` never
-  signs. Signing runs through `lib/git-sign-codespace` as `gpg.ssh.program`,
-  which turns git's cryptic "no key" or agent errors into "run codespace
-  ssh-auth <name>" and otherwise execs `ssh-keygen`.
+  `ssh-auth` has chosen a key on the host, and `ssh-auth` turns it on in
+  running codespaces that were set up before (`data/state/<name>/signing`);
+  `require` sets signing at create, so a commit fails until `ssh-auth`
+  rather than going unsigned (`--no-gpg-sign` still skips it once, and a
+  user's own config could turn it off); `off` never signs and starts no
+  service. Signing runs through `lib/git-sign-codespace` as
+  `gpg.ssh.program`, which posts the buffer to the service, turns its 503
+  into "run codespace ssh-auth", and otherwise execs `ssh-keygen`.
 - Private repos are cloned on the host with the codespace's token, offered
   to github.com through `GIT_CONFIG_*` for that one command, never written
   into the checkout.
-- The GitHub App broker from the NixOS sibling is not used.
+- **The GitHub App broker from the NixOS sibling is planned** (the user,
+  2026-12-16, tired of a PAT per codespace; this lifts the old non-goal).
+  Not built yet. The port: its broker and `github-app-login` largely as they
+  are, run as a host process the CLI starts (`socat … fork EXEC:…,nofork`,
+  like the signing service) instead of a systemd socket unit, with its socket
+  directory under `data/`. Each host logs in on its own and never shares
+  the refresh token, since each refresh rotates it. An org's repositories
+  need the app installed on that org; otherwise a PAT stays the fallback.
+  Where it slots into the token table is to be decided when it is built.
 - **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
   signing, the credential helper and `init.defaultBranch main` are all set at
   system level by `lib/container-setup`, so a user's dotfiles can still
@@ -257,7 +282,6 @@ exists, and `MODE=isolated` is refused.
 - Public HTTPS, mTLS, Cloudflare Tunnel or Tailscale for now. The SSH tunnel
   is the design. If one is added later, it must keep code-server unreachable
   without authentication.
-- The GitHub App token broker.
 - Idle auto-stop and sleep.
 - Coder, Kubernetes, envbuilder and Podman (same as both siblings).
 - QEMU/binfmt emulation for foreign-architecture images.
@@ -402,7 +426,7 @@ install-docker`. That command first prints a warning:
 Only after you type `yes` does it:
 1. run `apt-get install docker.io`, plus `docker-buildx` (warned about,
    not required, if universe is off) and whichever of the support packages
-   are missing (`git curl xz-utils jq iproute2 e2fsprogs socat`);
+   are missing (`git curl xz-utils jq iproute2 e2fsprogs socat python3`);
 2. add you to the `docker` group, which needs a new login;
 3. write `data/state/docker-installed-by-us`, listing only the Docker
    packages that were not there before.
@@ -422,7 +446,8 @@ is not needed.
 ```
 codespace                    CLI (bash): setup install-docker up new list shell down rebuild rm
                              logs status sync ssh-auth tunnel update gc backup restore uninstall
-lib/                         docker-wrapper, credential helper, in-container setup scripts
+lib/                         docker-wrapper, credential helper, in-container setup scripts,
+                             git-sign-service.py (the host's commit signer, Python 3 stdlib)
 tests/                       wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
                              the token table), apt.sh (mirror detection); none needs Docker
 manifest                     tool → version, url + sha256 for amd64 and arm64
@@ -449,6 +474,8 @@ data/state/<name>/           port, mode, last-used, generated devcontainer.json,
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)
 data/volumes/<name>          the named volumes a codespace's devcontainer.json made (unlabelled)
+data/signing/                sign.sock and signing.pub, mounted read-only in every codespace
+data/ssh-agent/              never mounted: the SSH_KEY agent, source.sock, signing.pub, sign.log
 data/docker/                 isolated mode only: dind's data-root
 ```
 
@@ -642,7 +669,8 @@ the design in §3 (dind, same-path mounts, `DOCKER_HOST`).
 
 ## 10. Working agreements
 
-- Run `shellcheck -x codespace lib/* tests/*.sh`, `tests/wrapper.sh`,
+- Run `shellcheck -x codespace $(ls lib/* | grep -v '\.py$') tests/*.sh`,
+  `python3 -m py_compile lib/*.py`, `tests/wrapper.sh`,
   `tests/secrets.sh` and `tests/apt.sh` before every commit. All must come
   out clean. A change to what the wrapper
   allows or refuses gets a case in `tests/wrapper.sh`.

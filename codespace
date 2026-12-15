@@ -18,7 +18,8 @@
 #   codespace logs <name>                editor log, when the page won't load
 #   codespace status [name]              caps, disk, editor health
 #   codespace sync <name>                re-push secrets and config
-#   codespace ssh-auth <name>|--all      ssh and signing: your forwarded agent, or SSH_KEY
+#   codespace ssh-auth                   commit signing in every codespace: your
+#                                        forwarded agent (ssh -A), or SSH_KEY
 #   codespace tunnel [name]              the ssh -L line for your PC
 #   codespace update                     git pull this install, then its pinned tools
 #   codespace gc                         remove codespaces idle past RETENTION_DAYS
@@ -160,7 +161,7 @@ need_cmds() {
       xz) pkgs+=(xz-utils) ;;
       ss) pkgs+=(iproute2) ;;
       lsattr|chattr) pkgs+=(e2fsprogs) ;;
-      ssh-add) pkgs+=(openssh-client) ;;
+      ssh-add|ssh-keygen) pkgs+=(openssh-client) ;;
       *) pkgs+=("$m") ;;
     esac
   done
@@ -723,14 +724,16 @@ stage_identity() {
   secrets_json "$STAGE/merged" > "$STAGE/secrets.json"
   mkdir -m 700 "$STAGE/in"
   secrets_sh "$STAGE/merged" > "$STAGE/in/secrets.sh"
-  # COMMIT_SIGNING: auto signs once ssh-auth has given a key; require signs
-  # from the start, so a commit fails until then rather than going unsigned;
-  # off never signs.
+  # COMMIT_SIGNING: auto signs once ssh-auth has chosen a key on this host;
+  # require signs from the start, so a commit fails until then rather than
+  # going unsigned; off never signs. Recorded, so ssh-auth knows which
+  # running codespaces still need signing turned on.
   local signing=0
   case "$COMMIT_SIGNING" in
     require) signing=1 ;;
-    auto) [ ! -s "$STATE/$name/ssh/signing.pub" ] || signing=1 ;;
+    auto) [ ! -s "$SHARED_AGENT/signing.pub" ] || signing=1 ;;
   esac
+  sput "$name" signing "$signing"
   resolve_apt_mirror
   {
     printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\nCODESPACE_NAME=%q\n' \
@@ -819,6 +822,7 @@ devcontainer_cli() {
   CODESPACE_NETWORK=$NETWORK \
   CODESPACE_RESTART=no \
   CODESPACE_EDITOR_DIR=$(readlink -f "$APPS/code-server/current") \
+  CODESPACE_SIGNING_DIR=$SIGNING \
   CODESPACE_DATA=$DATA \
   CODESPACE_ARCH=$(host_arch) \
   CODESPACE_ALLOW_HOST_ACCESS=$ALLOW_HOST_ACCESS \
@@ -1108,7 +1112,7 @@ start_editor() {
 }
 
 # The devcontainer CLI gives the container user this user's uid, which is
-# what lets the editor write the checkout and reach the ssh-auth socket. It
+# what lets the editor write the checkout and reach the signing socket. It
 # skips that when the uid is taken in the image, or the image sets
 # updateRemoteUserUID false; say so here, rather than as permission errors
 # later.
@@ -1117,7 +1121,7 @@ check_uid() {
   user=$(sget "$name" remote_user)
   cuid=$(docker exec "$cid" id -u "$user" 2>/dev/null) || return 0
   [ "$cuid" = "$(id -u)" ] && return 0
-  warn "$name's user $user has uid $cuid, but you are uid $(id -u): the editor may not be able to write the checkout or use ssh-auth. Its image keeps $user's uid (updateRemoteUserUID false, or uid $(id -u) is taken there)"
+  warn "$name's user $user has uid $cuid, but you are uid $(id -u): the editor may not be able to write the checkout or sign commits. Its image keeps $user's uid (updateRemoteUserUID false, or uid $(id -u) is taken there)"
 }
 
 # Create or start: the shared path of up, new and rebuild.
@@ -1151,18 +1155,20 @@ bring_up() {
   # made, so changing CONTAINER_REFS takes a rebuild.
   local -a refs_mount=()
   [ "$CONTAINER_REFS" = 0 ] || refs_mount=(--mount "type=bind,source=$REFS,target=/workspaces/refs")
-  mkdir -p "$(ssh_dir "$name")"; chmod 700 "$(ssh_dir "$name")"
+  # The wrapper mounts data/signing/ read-only; it must exist first, and the
+  # service should be listening, so a commit says "run ssh-auth" rather than
+  # "no service". Not with signing off.
+  mkdir -p "$SIGNING"; chmod 700 "$SIGNING"
+  [ "$COMMIT_SIGNING" = off ] || start_sign_service
   local out result refusals="$STATE/$name/refusals"
   rm -f "$refusals"
   # --secrets-file reaches the lifecycle commands and the dotfiles install;
-  # push_identity covers every later shell (CLAUDE.md §8). The ssh mount is
-  # empty until `codespace ssh-auth` puts an agent's socket in it.
+  # push_identity covers every later shell (CLAUDE.md §8).
   out=$(devcontainer_cli "$name" up \
           --workspace-folder "$WORKSPACES/$name" \
           --mount-workspace-git-root false \
           --id-label "$LABEL=$name" \
           "${refs_mount[@]+"${refs_mount[@]}"}" \
-          --mount "type=bind,source=$(ssh_dir "$name"),target=/opt/codespace-ssh" \
           --secrets-file "$STAGE/secrets.json" \
           "${DOTFILES_ARGS[@]}" "${cfg[@]}" "$@") || {
     record_pulled "${new_bases[@]+"${new_bases[@]}"}"
@@ -1192,10 +1198,11 @@ bring_up() {
   check_uid "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
   record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
-  if [ -s "$(ssh_dir "$name")/signing.pub" ] && [ "$COMMIT_SIGNING" != off ] && ! agent_alive "$name"; then
-    warn "commits in $name are signed, but its agent is gone: codespace ssh-auth $name before committing"
-  elif [ "$COMMIT_SIGNING" = require ] && [ ! -s "$(ssh_dir "$name")/signing.pub" ]; then
-    note "COMMIT_SIGNING=require: commits in $name fail until codespace ssh-auth $name"
+  local cid; cid=$(jq -r '.containerId' <<< "$result")
+  if [ "$(sget "$name" signing)" = 1 ] && ! has_signing_mount "$cid"; then
+    warn "$name was made before the signing service, so its commits cannot be signed until codespace rebuild $name (the checkout is kept)"
+  elif [ "$(sget "$name" signing)" = 1 ] && ! signing_ready; then
+    warn "commits in $name are signed, but no agent holds the key (a reboot, or the ssh -A session closed): codespace ssh-auth from an ssh -A session before committing"
   fi
   start_editor "$name"
   touch_used "$name"
@@ -1440,7 +1447,8 @@ cmd_tunnel() {
 }
 
 cmd_setup() {
-  need_cmds curl tar xz sha256sum ss jq git sudo systemctl lsattr
+  # socat and python3 run the commit signing service.
+  need_cmds curl tar xz sha256sum ss jq git sudo systemctl lsattr socat python3
   local arch; arch=$(host_arch)
   note "architecture: $arch"
   require_docker
@@ -1483,12 +1491,32 @@ cmd_setup() {
   note "setup done. Next: codespace up owner/repo"
 }
 
-# The agent `ssh-auth` provides lives on this host; only its socket is
-# mounted into the codespace, at /opt/codespace-ssh, with the .pub that
-# signs commits next to it. The private key never enters a container.
-ssh_dir() { echo "$STATE/$1/ssh"; }
+# Commit signing (the NixOS sibling's signing service, 2026-12-16). No
+# codespace ever holds an agent: an ssh-agent cannot tell signing a commit
+# from logging in to GitHub, so a codespace that could reach one could push
+# anywhere the key can. Instead one service on this host signs for all of
+# them (lib/git-sign-service.py) and returns only the signature, always in
+# namespace "git".
+#
+#   data/ssh-agent/   0700, never mounted: the shared agent holding SSH_KEY,
+#                     source.sock (a symlink to the agent the service signs
+#                     with), signing.pub, the service's pid and its log
+#   data/signing/     0700, mounted read-only into every codespace at
+#                     /opt/codespace-signing by the wrapper: sign.sock and a
+#                     copy of signing.pub. A directory, not the socket file,
+#                     because a bind mount of a file pins its inode and a
+#                     restarted service would leave codespaces on a dead one
+#
+# The container user has this user's uid (check_uid), which is what lets it
+# connect to the 0600 socket.
+SHARED_AGENT="$DATA/ssh-agent"
+SIGNING="$DATA/signing"
 
-# Stops whatever agent or relay ssh-auth started for this codespace.
+# Before 2026-12-16, ssh-auth relayed an agent into each codespace's
+# data/state/<name>/ssh/. Kept to stop those relays (ssh-auth, rm,
+# uninstall), which would otherwise go on handing the agent to codespaces
+# made before the service until the next reboot.
+ssh_dir() { echo "$STATE/$1/ssh"; }
 stop_agent() {
   local dir; dir=$(ssh_dir "$1")
   if [ -f "$dir/agent.pid" ]; then
@@ -1496,24 +1524,77 @@ stop_agent() {
   fi
   rm -f "$dir/agent.pid" "$dir/agent.sock"
 }
+stop_old_relays() {
+  local f n stopped=()
+  for f in "$STATE"/*/ssh/agent.pid; do
+    [ -f "$f" ] || continue
+    n=$(basename "$(dirname "$(dirname "$f")")")
+    stop_agent "$n"; stopped+=("$n")
+  done
+  [ ${#stopped[@]} -eq 0 ] || note "stopped the old agent relays into ${stopped[*]}: codespaces no longer get an agent"
+}
 
-agent_alive() { SSH_AUTH_SOCK="$(ssh_dir "$1")/agent.sock" ssh-add -l >/dev/null 2>&1; }
+# Is the signing service listening? Its pid, checked against what it runs,
+# never a process listing (pgrep -f matches itself, CLAUDE.md §8).
+sign_service_alive() {
+  local pid
+  pid=$(cat "$SHARED_AGENT/service.pid" 2>/dev/null) || return 1
+  [ -n "$pid" ] && [ -S "$SIGNING/sign.sock" ] \
+    && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$SIGNING/sign.sock"
+}
 
-# Two ways, chosen by what is at hand (the user's choice, 2026-12-14):
+# Starts the service unless it runs already. Like the old relays: setsid,
+# so it outlives this command but not a reboot (nothing of ours starts at
+# boot, CLAUDE.md §3); `up` and `ssh-auth` start it again.
+start_sign_service() {
+  sign_service_alive && return 0
+  need_cmds socat python3
+  # socat reads , : and spaces in an address as syntax.
+  [[ "$ROOT" =~ ^[A-Za-z0-9_./+@-]+$ ]] \
+    || die "the signing service cannot run from $ROOT: move the install to a path of letters, digits and _ . / + @ - only"
+  mkdir -p "$SHARED_AGENT" "$SIGNING"; chmod 700 "$SHARED_AGENT" "$SIGNING"
+  stop_sign_service
+  # nofork: the handler gets the connection itself as stdin and stdout, so
+  # its peer credentials name the codespace, not a socat in between.
+  CODESPACE_SIGN_STATE=$SHARED_AGENT setsid socat \
+    "UNIX-LISTEN:$SIGNING/sign.sock,fork,mode=600,unlink-early" \
+    "EXEC:python3 -I $LIB/git-sign-service.py,nofork" \
+    </dev/null >/dev/null 2>>"$SHARED_AGENT/sign.log" &
+  echo $! > "$SHARED_AGENT/service.pid"
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$SIGNING/sign.sock" ] && break; sleep 0.2; done
+  sign_service_alive || die "the signing service did not start (see $SHARED_AGENT/sign.log)"
+}
+
+stop_sign_service() {
+  if [ -f "$SHARED_AGENT/service.pid" ]; then
+    kill "$(cat "$SHARED_AGENT/service.pid")" 2>/dev/null || true
+  fi
+  rm -f "$SHARED_AGENT/service.pid" "$SIGNING/sign.sock"
+}
+
+# Can the service sign right now: an agent that holds the chosen key?
+signing_ready() {
+  [ -s "$SHARED_AGENT/signing.pub" ] || return 1
+  SSH_AUTH_SOCK="$SHARED_AGENT/source.sock" ssh-add -L 2>/dev/null \
+    | grep -qF "$(cut -d' ' -f2 "$SHARED_AGENT/signing.pub")"
+}
+
+# Was the container made with the signing mount? Mounts are fixed at create.
+has_signing_mount() {
+  docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$1" | grep -qw /opt/codespace-signing
+}
+
+# Two ways to give the service a key, chosen by what is at hand (the user's
+# choice, 2026-12-14):
 #   forwarded  you connected with `ssh -A` and your PC's agent holds a key:
-#              each codespace's socket is relayed to it, and the key never
-#              touches this server. It works while that SSH session is open.
+#              the service signs through it, and the key never touches this
+#              server. It works while that SSH session is open.
 #   SSH_KEY    otherwise: a (passphrase-protected) key on this server is
-#              unlocked once into one shared ssh-agent here (data/ssh-agent/,
-#              outside data/state/ so `list` never sees it), and each
-#              codespace's socket is relayed to that. The decrypted key lives
-#              only in that agent's memory, until the host reboots or
+#              unlocked once into one shared ssh-agent here. The decrypted
+#              key lives only in its memory, until the host reboots or
 #              `uninstall`; a later ssh-auth reuses it without asking again.
-# Either way each codespace gets its own relay, so `rm` stops only its own.
-SHARED_AGENT="$DATA/ssh-agent"
-
-# Sets AGENT_SOURCE (the socket the relays point at) and AGENT_PUB (the key
-# that signs), unlocking SSH_KEY into the shared agent if it is not already.
+# Sets AGENT_SOURCE and AGENT_PUB (the key that signs).
 AGENT_SOURCE="" AGENT_PUB=""
 agent_source() {
   if [ -n "${SSH_AUTH_SOCK:-}" ] && ssh-add -l >/dev/null 2>&1; then
@@ -1525,7 +1606,7 @@ agent_source() {
       ssh-add -L | grep -qF "$(cut -d' ' -f2 "$SSH_KEY.pub")" && AGENT_PUB=$(cat "$SSH_KEY.pub")
     fi
     [ -n "$AGENT_PUB" ] || AGENT_PUB=$(ssh-add -L | head -n 1)
-    note "relaying your forwarded agent (works while this SSH session is open)"
+    note "signing through your forwarded agent (works while this SSH session is open)"
     return 0
   fi
   [ -n "${SSH_KEY:-}" ] || die "no forwarded agent with a key (connect with ssh -A), and no SSH_KEY in the config"
@@ -1558,57 +1639,46 @@ stop_shared_agent() {
   rm -f "$SHARED_AGENT/agent.pid" "$SHARED_AGENT/agent.sock"
 }
 
-# Relays one codespace's socket to AGENT_SOURCE and turns signing on in it.
-relay_into() {
-  local name=$1 dir; dir=$(ssh_dir "$name")
-  mkdir -p "$dir"; chmod 700 "$dir"
-  stop_agent "$name"
-  # setsid, so the relay outlives this command but not a reboot. If its
-  # source goes away (a closed `ssh -A` session), connections fail until the
-  # next ssh-auth.
-  setsid socat "UNIX-LISTEN:$dir/agent.sock,fork,mode=600" "UNIX-CONNECT:$AGENT_SOURCE" \
-    </dev/null >/dev/null 2>&1 &
-  echo $! > "$dir/agent.pid"
-  local _
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$dir/agent.sock" ] && break; sleep 0.2; done
-  printf '%s\n' "$AGENT_PUB" > "$dir/signing.pub"
-  chmod 644 "$dir/signing.pub"
-  stage_identity "$name"
-  push_identity "$name" "$(container_of "$name")"
-  rm -rf "$STAGE"
-  note "ssh and commit signing ready in $name"
-}
-
-# Can this codespace take an agent now? Running, and made with the mount.
-ssh_auth_ready() {
-  local cid
-  [ "$(container_status "$1")" = running ] || { echo "not running (codespace up $1)"; return 1; }
-  cid=$(container_of "$1")
-  docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -qw /opt/codespace-ssh \
-    || { echo "made before ssh-auth existed (codespace rebuild $1, the checkout is kept)"; return 1; }
-}
-
+# One run serves every codespace, running or not yet made. A name or --all,
+# as before the service, is accepted and ignored.
 cmd_ssh_auth() {
-  [ $# -eq 1 ] || usage
-  local -a targets=() skipped=()
-  local d n why
-  if [ "$1" = --all ]; then
-    for d in "$STATE"/*/; do
-      [ -d "$d" ] || continue
-      n=$(basename "$d")
-      if why=$(ssh_auth_ready "$n"); then targets+=("$n"); else skipped+=("$n: $why"); fi
-    done
-    [ ${#targets[@]} -gt 0 ] || die "no running codespace to give an agent to"
-  else
-    require_codespace "$1"
-    why=$(ssh_auth_ready "$1") || die "$1 is $why"
-    targets=("$1")
-  fi
-  need_cmds ssh-add socat
+  [ $# -le 1 ] || usage
+  [ $# -eq 0 ] || note "ssh-auth no longer needs a codespace: it now serves all of them"
+  need_cmds ssh-add ssh-keygen
   agent_source
   [ -n "$AGENT_PUB" ] || die "the agent holds no key"
-  for n in "${targets[@]}"; do relay_into "$n"; done
-  for why in "${skipped[@]+"${skipped[@]}"}"; do note "skipped $why"; done
+  mkdir -p "$SHARED_AGENT" "$SIGNING"; chmod 700 "$SHARED_AGENT" "$SIGNING"
+  # Replaced by rename, so a request in flight never sees half a file.
+  ln -sfn "$AGENT_SOURCE" "$SHARED_AGENT/source.sock.new"
+  mv -T "$SHARED_AGENT/source.sock.new" "$SHARED_AGENT/source.sock"
+  printf '%s\n' "$AGENT_PUB" > "$SHARED_AGENT/signing.pub.new"
+  mv "$SHARED_AGENT/signing.pub.new" "$SHARED_AGENT/signing.pub"
+  printf '%s\n' "$AGENT_PUB" > "$SIGNING/signing.pub.new"
+  chmod 644 "$SIGNING/signing.pub.new"
+  mv "$SIGNING/signing.pub.new" "$SIGNING/signing.pub"
+  stop_old_relays
+  start_sign_service
+  signing_ready || die "the agent does not hold the key that should sign"
+  note "commit signing ready for every codespace: $(ssh-keygen -lf "$SHARED_AGENT/signing.pub" | awk '{print $2}')"
+
+  # COMMIT_SIGNING=auto turns signing on in a codespace once there is a
+  # key; running ones set up before that get their git config now.
+  local d n cid old=()
+  for d in "$STATE"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ "$(container_status "$n")" = running ] || continue
+    cid=$(container_of "$n")
+    if ! has_signing_mount "$cid"; then old+=("$n"); continue; fi
+    if [ "$COMMIT_SIGNING" = auto ] && [ "$(sget "$n" signing)" != 1 ]; then
+      stage_identity "$n"
+      push_identity "$n" "$cid"
+      rm -rf "$STAGE"
+      note "turned commit signing on in $n"
+    fi
+  done
+  [ ${#old[@]} -eq 0 ] \
+    || warn "made before the signing service, so they cannot sign until rebuilt (the checkout is kept): ${old[*]}. codespace rebuild <name>"
 }
 
 # Secrets and config changed since `up`: write them into the running
@@ -1627,7 +1697,7 @@ cmd_sync() {
 # --- install-docker (CLAUDE.md §6) ------------------------------------------------
 
 # What setup and the rest need besides Docker, by package.
-SUPPORT_PACKAGES=(git curl xz-utils jq iproute2 e2fsprogs socat)
+SUPPORT_PACKAGES=(git curl xz-utils jq iproute2 e2fsprogs socat python3)
 # Docker itself; only these are recorded, so `uninstall` can offer them back.
 # docker-buildx: Ubuntu's docker.io has no buildx, and BuildKit builds
 # features faster than the legacy builder (CLAUDE.md §9).
@@ -1787,8 +1857,9 @@ cmd_uninstall() {
   echo "  images it built or pulled (${#images[@]}):"
   for id in "${images[@]+"${images[@]}"}"; do printf '    %s\n' "$(image_label "$id")"; done
   [ -z "$network" ] || echo "  docker network: $network"
-  [ ${#agents[@]} -eq 0 ] || echo "  ssh-auth relays: ${agents[*]}"
+  [ ${#agents[@]} -eq 0 ] || echo "  old ssh-auth relays: ${agents[*]}"
   [ ! -f "$SHARED_AGENT/agent.pid" ] || echo "  the shared ssh-auth agent holding SSH_KEY"
+  [ ! -f "$SHARED_AGENT/service.pid" ] || echo "  the commit signing service"
   [ "$slice" = 0 ] || echo "  the caps on $SLICE (runtime properties under /run)"
   [ "$immutable" = 0 ] || echo "  the immutable bit on apps/code-server (so the folder can be deleted)"
   if [ "$have_docker" = 0 ]; then
@@ -1809,6 +1880,7 @@ cmd_uninstall() {
   fi
 
   for d in "${agents[@]+"${agents[@]}"}"; do stop_agent "$d"; done
+  stop_sign_service
   stop_shared_agent
   if [ ${#containers[@]} -gt 0 ]; then
     docker rm -f "${containers[@]}" >/dev/null && note "removed ${#containers[@]} containers"

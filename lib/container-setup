@@ -37,7 +37,6 @@ cat > /etc/profile.d/portable-codespaces.sh <<'EOF'
 # Portable-Codespaces: secrets and settings for every shell (written by
 # container-setup; rewritten by `codespace sync`).
 [ -r "$HOME/.codespace-secrets" ] && . "$HOME/.codespace-secrets"
-[ -d /opt/codespace-ssh ] && export SSH_AUTH_SOCK=/opt/codespace-ssh/agent.sock
 EOF
 if [ -n "${TIMEZONE:-}" ]; then
   echo "export TZ='$TIMEZONE'" >> /etc/profile.d/portable-codespaces.sh
@@ -83,18 +82,27 @@ git config --system --replace-all credential.https://github.com.helper codespace
 # (main only from Git 3.0). System level, so a user's own config still wins.
 git config --system init.defaultBranch main
 
+# No SSH key reaches a codespace (signing is done on the host), so a GitHub
+# remote written as git@github.com: goes over https with the token instead,
+# as in Codespaces. Only here: the host and the checkout's .git/config keep
+# whatever URL they have.
+git config --system --unset-all url.https://github.com/.insteadOf 2>/dev/null || true
+git config --system --add url.https://github.com/.insteadOf git@github.com:
+git config --system --add url.https://github.com/.insteadOf ssh://git@github.com/
+
 [ -z "${GIT_NAME:-}" ]  || git config --system user.name "$GIT_NAME"
 [ -z "${GIT_EMAIL:-}" ] || git config --system user.email "$GIT_EMAIL"
 
-# Commit signing through the agent `codespace ssh-auth` provides. The .pub
-# sits next to the agent's socket; the private key never enters here.
-# Signing goes through git-sign-codespace, which says what to do when there
-# is no key or the agent is gone, rather than git's own cryptic error.
+# Commit signing through the host's signing service (lib/git-sign-service.py),
+# which git reaches through git-sign-codespace. Only the .pub is here, in the
+# read-only /opt/codespace-signing; neither the key nor an agent ever is. The
+# client says what to do when the host cannot sign, rather than git's own
+# cryptic error.
 install -m 0755 "$dir/git-sign-codespace" /usr/local/bin/git-sign-codespace
 printf '%s\n' "${CODESPACE_NAME:-}" > /etc/portable-codespaces-name
 if [ "${SIGNING:-0}" = 1 ]; then
   git config --system gpg.format ssh
-  git config --system user.signingkey /opt/codespace-ssh/signing.pub
+  git config --system user.signingkey /opt/codespace-signing/signing.pub
   git config --system gpg.ssh.program /usr/local/bin/git-sign-codespace
   git config --system commit.gpgsign true
   git config --system tag.gpgsign true

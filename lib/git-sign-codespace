@@ -1,21 +1,56 @@
 #!/bin/sh
 # git-sign-codespace — git's gpg.ssh.program inside a codespace, set by
-# container-setup whenever commit signing is on.
+# container-setup whenever commit signing is on. Ported from the NixOS
+# sibling.
 #
-# Signing goes through the agent `codespace ssh-auth` puts at
-# /opt/codespace-ssh. When there is no key yet (COMMIT_SIGNING=require before
-# any ssh-auth), or the agent is gone (a host reboot, a closed `ssh -A`
-# session), git's own error is "Couldn't load public key" or an ssh-keygen
-# agent error. This says what to do instead. Everything else, verifying
-# included, goes straight to ssh-keygen.
+# git signs by running `<program> -Y sign -n git -f <public key> <buffer>`
+# and reading the signature from <buffer>.sig. This sends the buffer to the
+# host's signing service (lib/git-sign-service) at
+# /opt/codespace-signing/sign.sock and writes back what it returns, so
+# neither the private key nor the agent holding it, which could also log in
+# to GitHub, is ever reachable from here. The host always signs in namespace
+# "git" with the key `codespace ssh-auth` chose; -n and -f here are ignored.
+#
+# Every other mode (verify, find-principals, check-novalidate, which
+# `git log --show-signature` uses) needs no private key and goes straight to
+# ssh-keygen.
+#
+# Plain sh plus curl, because it runs in whatever image the codespace uses.
 
-case " $* " in
-  *" -Y sign "*)
-    if [ ! -s /opt/codespace-ssh/signing.pub ] \
-       || ! SSH_AUTH_SOCK=/opt/codespace-ssh/agent.sock ssh-add -l >/dev/null 2>&1; then
-      name=$(cat /etc/portable-codespaces-name 2>/dev/null || echo "<name>")
-      echo "commit signing is required in this codespace, but it has no key: on the server, run ./codespace ssh-auth $name (or commit with --no-gpg-sign to skip it once)" >&2
-      exit 1
-    fi ;;
-esac
+sock=/opt/codespace-signing/sign.sock
+name=$(cat /etc/portable-codespaces-name 2>/dev/null || echo "<name>")
+
+if [ "${1:-}" = -Y ] && [ "${2:-}" = sign ]; then
+  # The buffer is the last argument.
+  for buf in "$@"; do :; done
+  if [ ! -d /opt/codespace-signing ]; then
+    # Mounts are fixed when a container is made.
+    echo "git-sign-codespace: $name was made before the signing service: on the server, run ./codespace rebuild $name (the checkout is kept), or commit with --no-gpg-sign" >&2
+    exit 1
+  fi
+  if [ ! -S "$sock" ]; then
+    echo "git-sign-codespace: the signing service is not running: on the server, from an \`ssh -A\` session, run ./codespace ssh-auth (or commit with --no-gpg-sign to skip it once)" >&2
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "git-sign-codespace: this image has no curl, which signing needs" >&2
+    exit 1
+  fi
+  out="$buf.sig.tmp"
+  code=$(curl -sS --unix-socket "$sock" -o "$out" -w '%{http_code}' \
+    -H 'Content-Type: application/octet-stream' \
+    --data-binary "@$buf" http://host/sign) || code=000
+  if [ "$code" = 200 ] && [ -s "$out" ]; then
+    mv "$out" "$buf.sig"
+    exit 0
+  fi
+  # The service explains itself in the body: no key says to run ssh-auth,
+  # rather than git's own opaque "failed to sign".
+  echo "git-sign-codespace: the server did not sign (HTTP $code):" >&2
+  [ -s "$out" ] && sed 's/^/  /' "$out" >&2
+  echo "  (or commit with --no-gpg-sign to skip signing once)" >&2
+  rm -f "$out"
+  exit 1
+fi
+
 exec ssh-keygen "$@"
