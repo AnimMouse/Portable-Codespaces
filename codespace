@@ -18,7 +18,7 @@
 #   codespace logs <name>                editor log, when the page won't load
 #   codespace status [name]              caps, disk, editor health
 #   codespace sync <name>                re-push secrets and config
-#   codespace ssh-auth <name>            unlock SSH_KEY into the agent
+#   codespace ssh-auth <name>|--all      ssh and signing: your forwarded agent, or SSH_KEY
 #   codespace tunnel [name]              the ssh -L line for your PC
 #   codespace update                     git pull this install, then its pinned tools
 #   codespace gc                         remove codespaces idle past RETENTION_DAYS
@@ -1446,65 +1446,114 @@ agent_alive() { SSH_AUTH_SOCK="$(ssh_dir "$1")/agent.sock" ssh-add -l >/dev/null
 
 # Two ways, chosen by what is at hand (the user's choice, 2026-12-14):
 #   forwarded  you connected with `ssh -A` and your PC's agent holds a key:
-#              socat relays it into the codespace, and the key never touches
-#              this server. It works while that SSH session is open.
+#              each codespace's socket is relayed to it, and the key never
+#              touches this server. It works while that SSH session is open.
 #   SSH_KEY    otherwise: a (passphrase-protected) key on this server is
-#              unlocked into an ssh-agent here; the decrypted key lives only
-#              in that agent's memory, until it is stopped or the host
-#              reboots.
-cmd_ssh_auth() {
-  [ $# -eq 1 ] || usage
-  local name=$1 cid dir pub
-  require_codespace "$name"
-  [ "$(container_status "$name")" = running ] || die "$name is not running: codespace up $name"
-  cid=$(container_of "$name")
-  docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -qw /opt/codespace-ssh \
-    || die "$name was created before ssh-auth existed: codespace rebuild $name (the checkout is kept)"
-  need_cmds ssh-add
-  dir=$(ssh_dir "$name")
-  mkdir -p "$dir"; chmod 700 "$dir"
-  stop_agent "$name"
+#              unlocked once into one shared ssh-agent here (data/ssh-agent/,
+#              outside data/state/ so `list` never sees it), and each
+#              codespace's socket is relayed to that. The decrypted key lives
+#              only in that agent's memory, until the host reboots or
+#              `uninstall`; a later ssh-auth reuses it without asking again.
+# Either way each codespace gets its own relay, so `rm` stops only its own.
+SHARED_AGENT="$DATA/ssh-agent"
 
+# Sets AGENT_SOURCE (the socket the relays point at) and AGENT_PUB (the key
+# that signs), unlocking SSH_KEY into the shared agent if it is not already.
+AGENT_SOURCE="" AGENT_PUB=""
+agent_source() {
   if [ -n "${SSH_AUTH_SOCK:-}" ] && ssh-add -l >/dev/null 2>&1; then
-    need_cmds socat
-    # setsid, so the relay outlives this command but not a reboot. It keeps
-    # listening after the SSH session ends; connections then fail until the
-    # next ssh-auth from a new `ssh -A` session.
-    setsid socat "UNIX-LISTEN:$dir/agent.sock,fork,mode=600" "UNIX-CONNECT:$SSH_AUTH_SOCK" \
-      </dev/null >/dev/null 2>&1 &
-    echo $! > "$dir/agent.pid"
-    local _
-    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$dir/agent.sock" ] && break; sleep 0.2; done
+    AGENT_SOURCE=$SSH_AUTH_SOCK
     # The key that signs: SSH_KEY's, when the agent holds it; else the
     # agent's first.
-    pub=""
+    AGENT_PUB=""
     if [ -n "${SSH_KEY:-}" ] && [ -r "$SSH_KEY.pub" ]; then
-      ssh-add -L | grep -qF "$(cut -d' ' -f2 "$SSH_KEY.pub")" && pub=$(cat "$SSH_KEY.pub")
+      ssh-add -L | grep -qF "$(cut -d' ' -f2 "$SSH_KEY.pub")" && AGENT_PUB=$(cat "$SSH_KEY.pub")
     fi
-    [ -n "$pub" ] || pub=$(ssh-add -L | head -n 1)
-    note "relaying your forwarded agent into $name (works while this SSH session is open)"
-  else
-    [ -n "${SSH_KEY:-}" ] || die "no forwarded agent with a key (connect with ssh -A), and no SSH_KEY in the config"
-    [ -r "$SSH_KEY" ] && [ -r "$SSH_KEY.pub" ] || die "need both $SSH_KEY and $SSH_KEY.pub"
-    local out
-    out=$(ssh-agent -s -a "$dir/agent.sock") || die "could not start ssh-agent"
-    sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<< "$out" > "$dir/agent.pid"
-    # --foreground so ssh-add can read the passphrase from this terminal; the
-    # timeout so a forgotten prompt does not hold the key open forever.
-    if ! SSH_AUTH_SOCK="$dir/agent.sock" timeout --foreground 120 ssh-add "$SSH_KEY"; then
-      stop_agent "$name"
-      die "ssh-add failed"
-    fi
-    pub=$(cat "$SSH_KEY.pub")
-    note "unlocked $SSH_KEY into an agent for $name (until it reboots or codespace rm)"
+    [ -n "$AGENT_PUB" ] || AGENT_PUB=$(ssh-add -L | head -n 1)
+    note "relaying your forwarded agent (works while this SSH session is open)"
+    return 0
   fi
-  [ -n "$pub" ] || { stop_agent "$name"; die "the agent holds no key"; }
-  printf '%s\n' "$pub" > "$dir/signing.pub"
+  [ -n "${SSH_KEY:-}" ] || die "no forwarded agent with a key (connect with ssh -A), and no SSH_KEY in the config"
+  [ -r "$SSH_KEY" ] && [ -r "$SSH_KEY.pub" ] || die "need both $SSH_KEY and $SSH_KEY.pub"
+  AGENT_SOURCE="$SHARED_AGENT/agent.sock"
+  AGENT_PUB=$(cat "$SSH_KEY.pub")
+  # Already unlocked, by an earlier ssh-auth since the last reboot.
+  if SSH_AUTH_SOCK=$AGENT_SOURCE ssh-add -L 2>/dev/null | grep -qF "$(cut -d' ' -f2 "$SSH_KEY.pub")"; then
+    note "using $SSH_KEY, already unlocked"
+    return 0
+  fi
+  mkdir -p "$SHARED_AGENT"; chmod 700 "$SHARED_AGENT"
+  stop_shared_agent
+  local out
+  out=$(ssh-agent -s -a "$AGENT_SOURCE") || die "could not start ssh-agent"
+  sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<< "$out" > "$SHARED_AGENT/agent.pid"
+  # --foreground so ssh-add can read the passphrase from this terminal; the
+  # timeout so a forgotten prompt does not hold the key open forever.
+  if ! SSH_AUTH_SOCK=$AGENT_SOURCE timeout --foreground 120 ssh-add "$SSH_KEY"; then
+    stop_shared_agent
+    die "ssh-add failed"
+  fi
+  note "unlocked $SSH_KEY into an agent on this host (until it reboots)"
+}
+
+stop_shared_agent() {
+  if [ -f "$SHARED_AGENT/agent.pid" ]; then
+    kill "$(cat "$SHARED_AGENT/agent.pid")" 2>/dev/null || true
+  fi
+  rm -f "$SHARED_AGENT/agent.pid" "$SHARED_AGENT/agent.sock"
+}
+
+# Relays one codespace's socket to AGENT_SOURCE and turns signing on in it.
+relay_into() {
+  local name=$1 dir; dir=$(ssh_dir "$name")
+  mkdir -p "$dir"; chmod 700 "$dir"
+  stop_agent "$name"
+  # setsid, so the relay outlives this command but not a reboot. If its
+  # source goes away (a closed `ssh -A` session), connections fail until the
+  # next ssh-auth.
+  setsid socat "UNIX-LISTEN:$dir/agent.sock,fork,mode=600" "UNIX-CONNECT:$AGENT_SOURCE" \
+    </dev/null >/dev/null 2>&1 &
+  echo $! > "$dir/agent.pid"
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$dir/agent.sock" ] && break; sleep 0.2; done
+  printf '%s\n' "$AGENT_PUB" > "$dir/signing.pub"
   chmod 644 "$dir/signing.pub"
-  # Signing on, through this agent.
   stage_identity "$name"
-  push_identity "$name" "$cid"
+  push_identity "$name" "$(container_of "$name")"
+  rm -rf "$STAGE"
   note "ssh and commit signing ready in $name"
+}
+
+# Can this codespace take an agent now? Running, and made with the mount.
+ssh_auth_ready() {
+  local cid
+  [ "$(container_status "$1")" = running ] || { echo "not running (codespace up $1)"; return 1; }
+  cid=$(container_of "$1")
+  docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -qw /opt/codespace-ssh \
+    || { echo "made before ssh-auth existed (codespace rebuild $1, the checkout is kept)"; return 1; }
+}
+
+cmd_ssh_auth() {
+  [ $# -eq 1 ] || usage
+  local -a targets=() skipped=()
+  local d n why
+  if [ "$1" = --all ]; then
+    for d in "$STATE"/*/; do
+      [ -d "$d" ] || continue
+      n=$(basename "$d")
+      if why=$(ssh_auth_ready "$n"); then targets+=("$n"); else skipped+=("$n: $why"); fi
+    done
+    [ ${#targets[@]} -gt 0 ] || die "no running codespace to give an agent to"
+  else
+    require_codespace "$1"
+    why=$(ssh_auth_ready "$1") || die "$1 is $why"
+    targets=("$1")
+  fi
+  need_cmds ssh-add socat
+  agent_source
+  [ -n "$AGENT_PUB" ] || die "the agent holds no key"
+  for n in "${targets[@]}"; do relay_into "$n"; done
+  for why in "${skipped[@]+"${skipped[@]}"}"; do note "skipped $why"; done
 }
 
 # Secrets and config changed since `up`: write them into the running
@@ -1683,7 +1732,8 @@ cmd_uninstall() {
   echo "  images it built or pulled (${#images[@]}):"
   for id in "${images[@]+"${images[@]}"}"; do printf '    %s\n' "$(image_label "$id")"; done
   [ -z "$network" ] || echo "  docker network: $network"
-  [ ${#agents[@]} -eq 0 ] || echo "  ssh-auth agents: ${agents[*]}"
+  [ ${#agents[@]} -eq 0 ] || echo "  ssh-auth relays: ${agents[*]}"
+  [ ! -f "$SHARED_AGENT/agent.pid" ] || echo "  the shared ssh-auth agent holding SSH_KEY"
   [ "$slice" = 0 ] || echo "  the caps on $SLICE (runtime properties under /run)"
   [ "$immutable" = 0 ] || echo "  the immutable bit on apps/code-server (so the folder can be deleted)"
   if [ "$have_docker" = 0 ]; then
@@ -1704,6 +1754,7 @@ cmd_uninstall() {
   fi
 
   for d in "${agents[@]+"${agents[@]}"}"; do stop_agent "$d"; done
+  stop_shared_agent
   if [ ${#containers[@]} -gt 0 ]; then
     docker rm -f "${containers[@]}" >/dev/null && note "removed ${#containers[@]} containers"
   fi

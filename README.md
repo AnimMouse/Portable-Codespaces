@@ -154,8 +154,12 @@ cd ~ && rm -rf /root/portable-codespaces
    ssh and signed commits (your key never touches the server):
 
    ```bash
-   cd ~/portable-codespaces && ./codespace ssh-auth <name>
+   cd ~/portable-codespaces && ./codespace ssh-auth <name>    # or --all, for every running one
    ```
+
+   Without `ssh -A`, it uses `SSH_KEY` from the config instead: a key on the
+   server, unlocked once (one passphrase prompt, even with `--all`) into an
+   agent that lasts until the server reboots.
 
    With `COMMIT_SIGNING=require` in the config, commits in a codespace fail
    until you do, saying so, instead of quietly going unsigned.
@@ -169,6 +173,7 @@ cd ~ && rm -rf /root/portable-codespaces
 | `./codespace down <name>` | stop it; the container is kept |
 | `./codespace down --all` | stop every running codespace, e.g. before `sudo poweroff` (save your files first: whatever runs in a terminal is killed) |
 | `./codespace sync <name>` | push changed secrets or config into it |
+| `./codespace ssh-auth --all` | ssh and commit signing in every running codespace (after a reboot: `up` them, then this) |
 | `./codespace shell <name>` | a terminal in it, from the server |
 | `./codespace status [name]` | caps, disk, usage, editor health |
 | `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |

@@ -150,8 +150,15 @@ Carried over from the NixOS sibling §8:
   - **forwarded**: with `ssh -A` and a key in the PC's agent, `socat` on the
     host relays it. The key never touches the server; it works while that
     session is open.
-  - **`SSH_KEY`**: otherwise, a key on the server is unlocked into an
-    `ssh-agent` on the host. The decrypted key lives only in its memory.
+  - **`SSH_KEY`**: otherwise, a key on the server is unlocked into **one
+    shared** `ssh-agent` on the host (`data/ssh-agent/`, outside
+    `data/state/` so `list` never sees it). The decrypted key lives only in
+    its memory; a later `ssh-auth` reuses it without asking again.
+
+  Each codespace gets its own `socat` relay to the forwarded agent or the
+  shared one, so `rm` stops only its own. `ssh-auth --all` (2026-12-15) does
+  every running codespace with the `ssh-auth` mount in one go, one
+  passphrase prompt at most, and names the ones it skips.
 
   Either way only the agent's socket and the `.pub` are mounted into the
   container (`/opt/codespace-ssh`), and the private key never enters it.
