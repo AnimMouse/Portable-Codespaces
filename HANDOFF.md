@@ -1,159 +1,139 @@
 # HANDOFF
 
-Where things stand. CLAUDE.md is the design authority; this file is state.
+Where things stand, as of 2026-12-16. CLAUDE.md is the design authority and
+holds the measured numbers (§9); this file is state: what exists, where it
+was verified, and what is open.
 
-## Done
+## Status
 
-- **Design** (CLAUDE.md), agreed with the user 2026-11-08.
-- **Scaffold** (2026-11-19).
-- **Phase 1** (2026-11-19), host mode, **verified on x86_64** (2026-12-04,
-  below), not yet on arm64:
-  - `setup`: checks commands, architecture, Docker access, the cgroup driver
-    (`systemd 2` required), the port range and the disk floor. It records
-    pre-existing images, installs the manifest's tools (sha256-verified,
-    renamed into place, code-server made immutable) and writes the
-    `bin/devcontainer` shim.
-  - `up` (repo or existing name, `--name`), `new`, `rebuild`, `down`, `rm`
-    (`--repo` asks first), `list`, `shell` (`-- cmd` too), `logs`, `status`,
-    `tunnel`.
-  - The slice `portablecodespaces.slice`: `systemctl set-property --runtime`
-    with CPUQuota, CPUWeight, MemoryMax, MemorySwapMax=0, TasksMax and
-    IOWeight, applied by every `up` before any container starts, then read
-    back.
-  - `lib/docker-wrapper`: adds the caps, the label, our network, the
-    loopback-only editor port and the read-only code-server mount to the one
-    `docker run`. It refuses whatever would reach the host (CLAUDE.md §5).
-  - After `devcontainer up`, `up` checks the container (label, cgroup parent,
-    OOM score, not privileged, only `127.0.0.1:<port>` published, and the
-    kernel's `/proc/<pid>/cgroup`). A container that fails is stopped.
-  - The editor is code-server from `/opt/code-server`, started with `docker
-    exec -d` as the remote user and probed on `/healthz`.
+| Phase | State |
+|---|---|
+| 1 — Foundation (host mode, caps, wrapper, lifecycle) | **Done.** Verified on real x86_64 and arm64 VMs. Pi and a production VPS still to run |
+| 2 — Identity (secrets, token, dotfiles, ssh-auth, sync) | **Done.** Verified by the user on their DigitalOcean droplet |
+| 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; **`backup`/`restore` and `gc` next** |
+| Isolated mode | Deferred until there is a use case (CLAUDE.md §9) |
 
-## Verified here (dev container: Ubuntu 26.04 x86_64, no Docker, no systemd)
+Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace lib/*
+tests/*.sh`, `tests/wrapper.sh` (50 cases), `tests/secrets.sh` (20),
+`tests/apt.sh` (8). None needs Docker.
 
-- shellcheck clean. `tests/wrapper.sh`: 43 cases. A deliberately broken
-  wrapper fails it.
-- Tool install for real: the three downloads verified and unpacked, the
-  reinstall is a no-op, a wrong sha256 is refused with no leftovers, and
-  `bin/devcontainer --version` prints 0.90.0.
-- `chattr +i` fails here (no `CAP_LINUX_IMMUTABLE`), and setup stops with a
-  clear error.
-- With a stub docker, through the real devcontainer CLI: a generated config
-  and a repo's own config are accepted, and a compose config is refused.
-- Config validation, port allocation, URL to name, `list`, `tunnel`, and the
-  caps math.
+## What exists
 
-## Verified on a real host (2026-12-04)
+**Commands:** `setup`, `install-docker`, `up` (repo, name, `--name`,
+`--config`), `new`, `rebuild`, `down` (`--all`), `rm` (`--repo`), `list`/`ls`,
+`shell` (`-- cmd`), `logs`, `status`, `tunnel`, `sync`, `ssh-auth`
+(`--all`), `update`, `uninstall` (`--yes`). Stubbed: `gc`, `backup`,
+`restore`.
 
-A disposable DigitalOcean VM: x86_64, Ubuntu 26.04.1, docker.io 29.1.3, 2 vCPU,
-4 GB. Measured, not inferred; the numbers are in CLAUDE.md §9.
+**Production safety (CLAUDE.md §5):** one slice for all codespaces with CPU,
+memory, pids and OOM caps, set with `systemctl set-property --runtime`
+before any container starts and checked in the kernel after every `up`
+(a failed `up` included). `lib/docker-wrapper` adds the caps, label,
+network, loopback-only port and read-only code-server, and refuses what
+would reach the host. Root is refused. Images we own are named positively
+(`vsc-*`, plus base images `up` saw arrive), never "anything not there
+before".
 
-- `setup` from nothing (Docker from apt), `up` of this repo in 1m37s.
-- The caps in the kernel's own files; every process in the slice at OOM
-  score 500, `docker exec` ones included; only `127.0.0.1:9001` listening,
-  and the public IP refused.
-- CPU cap and priority under load, memory cap with an OOM kill, reboot with
-  nothing autostarting and `up` restoring the caps.
-- Refusals through the real CLI: `--privileged`, `appPort`, the docker
-  socket, `--network=host`, compose. No container left behind by any.
-- `down`, `up`, `list`, `status`, `logs`, `shell`, `rm --repo`, `tunnel`, and
-  the editor's `/healthz` through `ssh -L`.
-- Fixed there: the wrapper's refusal reason was buried above the
-  devcontainer CLI's stack trace; `up` now repeats it as its last line.
+**Identity (CLAUDE.md §3):**
+- Secrets in one folder, `.portable-codespaces/secrets/`: `all`,
+  `owners/<owner>`, `repos/<owner>/<repo>`, `<name>`, merged broadest
+  first. The older layout migrates once, automatically.
+- Tokens keep the name they were given (the Sprites table).
+- A credential helper answers for github.com only.
+- Private clones run on the host with the token, never written into the
+  checkout.
+- `ssh-auth`: a forwarded agent, or `SSH_KEY` unlocked once into a shared
+  agent, relayed per codespace. `--all` does every running one.
+- `COMMIT_SIGNING=auto|require|off`, with a clear "run ssh-auth" error from
+  `lib/git-sign-codespace`.
+- The environment sets identity, signing, auth and `init.defaultBranch
+  main` at system level. Dotfiles are optional and for preferences only.
 
-## This repo's dev container
+**Other features:**
+- `--config repo|template|plain|auto|<path>` and the NixOS template, with
+  `.persist` and Claude Code volumes, recorded in `data/volumes/`.
+- `/workspaces/refs`, shared by every codespace (`CONTAINER_REFS=0` turns
+  it off).
+- `APT_MIRROR`, else the host's own Ubuntu mirror.
+- `list` shows `NAME PORT STATE IDLE URL`, as in the NixOS sibling.
+- `update` pulls by fast-forward only, then hands over to the new
+  `codespace` for the tools.
+- `uninstall` is a dry run by default.
 
-`.devcontainer/` has docker-in-docker and sets `UNSAFE_NO_CAPS=1`, so the
-whole flow except the caps runs here. The caps can only be tested on a real
-host.
+## Where each part was verified
 
-Run there on 2026-12-04 (Docker 29.10.1, cgroupfs): `setup` (chattr works,
-the container is privileged), `new`, `down`, `up`, `rebuild`, `status`,
-`logs`, `shell`. No cgroup parent, as intended; OOM score 500 on every
-process, pids limit, only `127.0.0.1:<port>`, code-server read-only and
-immutable, our network. Found there:
+| Where | What |
+|---|---|
+| DigitalOcean x86_64 VM (2026-12-04) | Phase 1 end to end; caps measured under load; reboot |
+| Oracle arm64 VM (2026-12-13) | Phase 1 again with the arm64 tools; combined CPU cap across two codespaces |
+| The user's DigitalOcean droplet (2026-12-15) | Phase 2: real PAT, private clone, `git push`, dotfiles, `ssh -A` signing |
+| This dev container (`UNSAFE_NO_CAPS=1`, no systemd) | everything except the caps: `--config`, refs, apt mirror, failed `up`, `down --all`, `list`, `COMMIT_SIGNING`, `ssh-auth --all` in both modes, the secrets folder and migration, `uninstall` next to a production stand-in |
+| Throwaway containers and clones | `install-docker` (fresh `ubuntu:26.04`), the Docker offer in `uninstall`, `update` (a clone with its own origin, a real manifest bump) |
 
-- `new` was refused for mounting the whole install: the CLI mounts the
-  nearest git root. Fixed with `--mount-workspace-git-root false`.
-- `up AnimMouse/Portable-Codespaces` is now refused, correctly: this repo's
-  own `.devcontainer/` uses docker-in-docker, which needs `--privileged`.
-  Test with `new` or another public repo.
+## Not yet verified
 
-## Verified on arm64 (2026-12-13)
+- **The Pi** (Ubuntu 24.04): check `memory` is in
+  `/sys/fs/cgroup/cgroup.controllers` first.
+- **A production VPS:** default caps, load tests inside them only (CLAUDE.md
+  §10).
+- **`install-docker` on a real fresh VPS** (README step 2).
+- **`uninstall --yes` on a real host:** the slice revert (`systemctl
+  revert`) has never run with systemd.
+- **`APT_MIRROR` auto-detection on a real provider's mirror**
+  (DigitalOcean, Oracle). Their layouts are only in `tests/apt.sh`.
+- **`COMMIT_SIGNING`, `ssh-auth --all` and the secrets migration on the
+  user's server.** They arrive with the next `codespace update` there.
 
-A disposable Oracle Ampere VM: Ubuntu 26.04.1, docker.io 29.1.3, 1 vCPU, 4 GB,
-the install copied with its `.git`. The x86_64 run repeated: `setup` with the
-arm64 tools, `new` and `up octocat/Hello-World`, caps in the kernel files,
-OOM score 500 everywhere, loopback-only ports, CPU (combined cap and
-priority) and memory load tests, refusals, lifecycle, tunnel, reboot.
-Numbers in CLAUDE.md §9. Fixed there: a foreign-architecture image's reason
-is now repeated as `up`'s last line.
+## Open questions and issues
 
-## Next: the Pi, then one production VPS
+- **`backup` design, waiting on the user:**
+  - encryption with `gpg --symmetric` (already on Ubuntu) or `age` (an extra
+    apt package);
+  - whether it stops every running codespace or only some.
 
-On the Pi (Ubuntu 24.04), check `cat /sys/fs/cgroup/cgroup.controllers`
-includes `memory` first. On production, keep the default caps and run the
-load tests inside them only (CLAUDE.md §10).
+  The rest of the design is agreed (CLAUDE.md §9).
+- **`gc`, to decide when built:** whether removing an idle codespace also
+  deletes its checkout, as Codespaces does, which loses uncommitted work.
+- **isak-platform's `post-create.sh`** failed on the user's server with
+  `env: 'node': No such file or directory`, but passed in full in this dev
+  container. Cause unknown; waiting on the full log, which shows the step,
+  and the server's `uname -m`, `id -u` and secret key names. The user works
+  around it with `--config template`.
+- **`AUTOSTART=1`** (for the Pi) needs the caps in place before Docker
+  restarts anything at boot; refused until solved.
 
-## Phase 2 (2026-12-14)
+## Decisions made with the user, this stretch
 
-Written and run in the dev container: secrets scopes, the token table,
-the credential helper, identity, dotfiles, `ssh-auth` (forwarded and
-`SSH_KEY`) with signing, `sync`. Details in CLAUDE.md §9. Codespaces made
-before Phase 2 need `codespace rebuild` for the `/opt/codespace-ssh` mount.
+- **2026-12-14:**
+  - tokens follow the Sprites table;
+  - `ssh-auth` supports both forwarding and a key file;
+  - `--config` and the template are ported from the NixOS sibling;
+  - `APT_MIRROR` falls back to the host's mirror.
+- **2026-12-15:**
+  - isolated mode deferred;
+  - root refused, with the README showing how to make a user;
+  - `COMMIT_SIGNING` added;
+  - `ssh-auth --all` with one shared key agent;
+  - `/workspaces/refs` with `CONTAINER_REFS`;
+  - `list` in the NixOS format;
+  - the environment owns git config, not dotfiles.
+- **2026-12-16:** all secrets in one folder, with an owner scope
+  (`owners/`, not `repos/<owner>/all`, as a repo may be named `all`).
 
-**Done (2026-12-15):** verified by the user on their DigitalOcean droplet:
-secrets, a private repo, `git push` with a real PAT, dotfiles, and `ssh -A`
-from Windows into `codespace ssh-auth`, with signed commits.
+## The user's dotfiles
 
-## `--config` and the template (2026-12-14)
+`AnimMouse/dotfiles-codespaces` is now for **GitHub Codespaces only**
+(commit a9460e8 there). Its README tells the sibling repos' sessions to
+stop using it and what to set at system level instead. Still to do in the
+siblings' own sessions: drop the dotfiles setting, and add
+`init.defaultBranch main` to the NixOS VM and Sprites.
 
-Ported from the NixOS sibling and run in the dev container (CLAUDE.md §9).
-To work on this repo itself in a codespace, which its own docker-in-docker
-config cannot: `codespace up AnimMouse/Portable-Codespaces --config template`.
+## On the user's server, after the next `codespace update`
 
-## apt mirror (2026-12-14)
-
-`APT_MIRROR`, else the host's own mirror when it is Ubuntu, else `off`. Run
-in the dev container: explicit, auto (this container's host mirror) and
-`off`, with `apt-get update` through the mirror. Not yet seen on a real VPS
-provider's mirror; DigitalOcean's and Oracle's layouts are in `tests/apt.sh`.
-
-## Root and dotfiles fixes (2026-12-14)
-
-From the user's DigitalOcean droplet, run as root: the dotfiles clone failed
-with "dubious ownership", and the install command had a typo. Root is now
-refused (README "If you log in as root"), a uid mismatch after `up` is
-warned about, the dotfiles clone has `safe.directory`, and a missing install
-command is warned about. All four reproduced and checked in the dev
-container.
-
-## Failed `up` and `ls` (2026-12-15)
-
-A `postCreateCommand` failure left the container running, unchecked and
-shown as `running`. It is now checked as after a good `up`, left up to
-debug, and shown as `failed` until a successful `up` or `rebuild`. `ls` is
-an alias of `list`. isak-platform's `post-create.sh` failed on the user's
-server with `env: 'node'` but passed in the dev container; cause unknown,
-waiting on the full log.
-
-## Secrets folder and owner scope (2026-12-16)
-
-All secrets under `.portable-codespaces/secrets/`: `all`, `owners/<owner>`
-(new), `repos/<owner>/<repo>`, `<name>`; `all`, `owners` and `repos` are
-reserved names; the old layout migrates once. `tests/secrets.sh` covers
-the order, case-insensitive matching, a repo named `all`, the migration
-and the reserved names; run live in the dev container.
-
-## Then
-
-- `install-docker` (2026-12-15): built, run in a fresh `ubuntu:26.04`
-  container; try it on the next fresh VPS (README step 2).
-- `uninstall` (2026-12-15): built, run in the dev container with a
-  production stand-in; the slice revert needs a real host.
-- `update` (2026-12-15): built, run in a throwaway clone (CLAUDE.md §9).
-- Phase 3: `gc`, `backup`/`restore`
-  (encrypted, for destroying a disposable VPS between sessions).
-- Isolated mode: deferred until there is a use case (CLAUDE.md §9).
-- `AUTOSTART=1`: needs the caps in place before Docker restarts anything at
-  boot.
+- Secrets move into `.portable-codespaces/secrets/` on the first command.
+- Remove `DOTFILES_REPOSITORY` and `DOTFILES_INSTALL_COMMAND` from the
+  config.
+- In existing codespaces, `rm ~/.config/git/local` (or `rebuild`), then
+  `codespace sync <name>` for the default branch and signing settings.
+- After a reboot: `up` the codespaces, then `ssh-auth --all` from an `ssh -A`
+  session.
