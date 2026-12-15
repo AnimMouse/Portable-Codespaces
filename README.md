@@ -116,7 +116,7 @@ cd ~ && rm -rf /root/portable-codespaces
    GIT_NAME="Your Name"
    GIT_EMAIL=you@example.com
    #DOTFILES_REPOSITORY=owner/dotfiles
-#DOTFILES_INSTALL_COMMAND=install.sh    # exactly as named in that repo
+   #DOTFILES_INSTALL_COMMAND=install.sh # exactly as named in that repo
    #TIMEZONE=Asia/Manila
    #CPU_MAX=50%                    # the defaults; raise them on a box of your own
    #MEM_MAX=40%
