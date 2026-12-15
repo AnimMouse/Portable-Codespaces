@@ -4,8 +4,10 @@ A GitHub Codespaces-like system for any Ubuntu VPS or Raspberry Pi. The whole
 install is one folder in `~`: clone it, run `codespace setup`, and open
 code-server editors in your browser through an SSH tunnel.
 
-> **Status: Phase 1 verified on x86_64 and arm64 (Ubuntu 26.04); Phase 2
-> (secrets, git push, dotfiles, ssh-auth) written, not yet run on a real host.** Host mode with
+> **Status: Phase 1 (host mode, caps) verified on x86_64 and arm64 (Ubuntu
+> 26.04); Phase 2 (secrets, git push, dotfiles, ssh-auth) verified on a real
+> host. Phase 3 in progress: install-docker, update and uninstall are built;
+> backup, restore and gc are next.** Host mode with
 > `setup`, `up`, `down`, `rm`, `list`, `shell`, `logs`, `status` and `tunnel`.
 > Plus `sync` and `ssh-auth`. See [HANDOFF.md](HANDOFF.md).
 

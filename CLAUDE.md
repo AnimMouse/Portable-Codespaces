@@ -554,8 +554,12 @@ installed at create with the secrets; `ssh-auth` in both modes, with signed
 commits; `rm` stops the agent. `tests/secrets.sh` covers merging, the token
 table and quoting.
 
-**Still to verify:** a private clone and a `git push` with a real PAT, and
-forwarding from Windows OpenSSH over a real `ssh -A`.
+**Verified by the user on a real host (2026-12-15, their DigitalOcean
+droplet, run as a normal user):** secrets, a private clone and `git push`
+with a real PAT, dotfiles, and `ssh-auth` forwarded from Windows OpenSSH
+over `ssh -A`, with signed commits. **Phase 2 is done.** The signing issue
+found there came from the user's dotfiles, not from here (§3, "The
+environment owns git").
 
 ### `--config` and the template (2026-12-14)
 

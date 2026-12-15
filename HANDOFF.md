@@ -102,8 +102,9 @@ the credential helper, identity, dotfiles, `ssh-auth` (forwarded and
 `SSH_KEY`) with signing, `sync`. Details in CLAUDE.md §9. Codespaces made
 before Phase 2 need `codespace rebuild` for the `/opt/codespace-ssh` mount.
 
-Still to try on a real host with your own PAT: a private repo, `git push`,
-and `ssh -A` from Windows into `codespace ssh-auth`.
+**Done (2026-12-15):** verified by the user on their DigitalOcean droplet:
+secrets, a private repo, `git push` with a real PAT, dotfiles, and `ssh -A`
+from Windows into `codespace ssh-auth`, with signed commits.
 
 ## `--config` and the template (2026-12-14)
 
