@@ -88,6 +88,7 @@ load_config() {
   RETENTION_DAYS="${RETENTION_DAYS:-30}"
   AUTOSTART="${AUTOSTART:-0}"
   ALLOW_HOST_ACCESS="${ALLOW_HOST_ACCESS:-0}"
+  CONTAINER_REFS="${CONTAINER_REFS:-1}"
   UNSAFE_NO_CAPS="${UNSAFE_NO_CAPS:-0}"
   DEFAULT_IMAGE="${DEFAULT_IMAGE:-mcr.microsoft.com/devcontainers/base:ubuntu26.04}"
 
@@ -105,6 +106,7 @@ load_config() {
     *) die "AUTOSTART must be 0 or 1, not '$AUTOSTART'" ;;
   esac
   case "$ALLOW_HOST_ACCESS" in 0|1) ;; *) die "ALLOW_HOST_ACCESS must be 0 or 1" ;; esac
+  case "$CONTAINER_REFS" in 0|1) ;; *) die "CONTAINER_REFS must be 0 or 1" ;; esac
   # Written into a profile script inside every codespace.
   [[ "${TIMEZONE:-}" =~ ^[A-Za-z0-9_+/-]*$ ]] || die "TIMEZONE must look like Asia/Manila, not '$TIMEZONE'"
   case "$UNSAFE_NO_CAPS" in
@@ -356,7 +358,9 @@ validate_name() {
   local n=$1
   [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
     || die "invalid codespace name '$n': lowercase letters, digits and '-', starting with a letter or digit"
-  [ "$n" != refs ] || die "'refs' is reserved for /workspaces/refs"
+  # A codespace called refs would mount its own workspace over
+  # /workspaces/refs and hide every reference repo from itself.
+  [ "$n" != refs ] || die "'refs' is reserved for /workspaces/refs; for a repo really named refs, pick another name: codespace up owner/refs --name refs-upstream"
 }
 
 slugify() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//; s/-*$//'; }
@@ -1078,6 +1082,12 @@ bring_up() {
   # this keeps it from being asked for.
   stage_identity "$name"
   fetch_dotfiles "$name" "$STAGE/merged"
+  # /workspaces/refs, as in the NixOS sibling: reference checkouts that every
+  # codespace shares, since only /workspaces/<name> is otherwise kept (in real
+  # Codespaces all of /workspaces is). A mount is fixed when the container is
+  # made, so changing CONTAINER_REFS takes a rebuild.
+  local -a refs_mount=()
+  [ "$CONTAINER_REFS" = 0 ] || refs_mount=(--mount "type=bind,source=$REFS,target=/workspaces/refs")
   mkdir -p "$(ssh_dir "$name")"; chmod 700 "$(ssh_dir "$name")"
   local out result refusals="$STATE/$name/refusals"
   rm -f "$refusals"
@@ -1088,7 +1098,7 @@ bring_up() {
           --workspace-folder "$WORKSPACES/$name" \
           --mount-workspace-git-root false \
           --id-label "$LABEL=$name" \
-          --mount "type=bind,source=$REFS,target=/workspaces/refs" \
+          "${refs_mount[@]+"${refs_mount[@]}"}" \
           --mount "type=bind,source=$(ssh_dir "$name"),target=/opt/codespace-ssh" \
           --secrets-file "$STAGE/secrets.json" \
           "${DOTFILES_ARGS[@]}" "${cfg[@]}" "$@") || {

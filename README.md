@@ -197,6 +197,33 @@ A choice sticks to the codespace. Anything but `repo` is copied to
 <name>`. Giving `--config` again rewrites it and keeps the old one as `.bak`.
 Every config, whichever you pick, still gets the caps and the refusals.
 
+### What persists, and `/workspaces/refs`
+
+| Inside the codespace | On the server | Survives `rebuild` / `rm` |
+|---|---|---|
+| `/workspaces/<name>` | `data/workspaces/<name>/` | **yes** (`rm --repo` deletes it) |
+| `/workspaces/refs` | `data/refs/` | **yes**, and shared with every codespace |
+| `/workspaces/.persist`, `~/.claude` (the template) | Docker volumes | **yes** (`rm --repo` deletes them) |
+| anything else: `$HOME`, `/tmp`, installed packages | the container | no |
+
+In real Codespaces all of `/workspaces` persists, so cloning a repo next to
+your project for reference just works. Here only the project is kept, so, as
+in the NixOS sibling, `/workspaces/refs` gives you the same shape:
+
+```bash
+cd /workspaces/refs && git clone https://github.com/someone/library
+cd /workspaces/project && ls ../refs/library
+```
+
+Clone a big reference repo once and every codespace can read it. Because
+every codespace can also *write* there, it is the wrong place for anything
+project-specific or secret, or anything that runs on its own.
+`CONTAINER_REFS=0` in the config turns the mount off (takes a `rebuild`).
+
+`refs` is a reserved codespace name, since one called that would hide every
+reference repo from itself. For a repo really named `refs`: `./codespace up
+owner/refs --name refs-upstream`.
+
 ### apt inside codespaces
 
 Codespaces download packages from the server's own Ubuntu mirror (for

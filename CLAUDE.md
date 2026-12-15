@@ -419,7 +419,8 @@ apps/<tool>/current          symlink to the active version
 bin/                         shims
 .portable-codespaces/        config, secrets, repos/<owner>/<repo>.secrets, <name>.secrets (0600)
 data/workspaces/<name>/      checkouts; only this is bind-mounted, at /workspaces/<name>
-data/refs/                   mounted at /workspaces/refs in every container (NixOS sibling)
+data/refs/                   mounted at /workspaces/refs in every container (NixOS sibling;
+                             CONTAINER_REFS=0 turns it off); shared and writable by all
 data/state/<name>/           port, mode, last-used, generated devcontainer.json, secrets inbox
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)

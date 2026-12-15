@@ -63,6 +63,14 @@
 # stops there. Never on a VPS or the Pi.
 #UNSAFE_NO_CAPS=0
 
+# --- /workspaces/refs -----------------------------------------------------------
+# data/refs/ is mounted at /workspaces/refs in every codespace, as in the
+# NixOS sibling: clone reference repos there once and every codespace can
+# read them (`cd /workspaces/refs && git clone …`). Shared and writable by all
+# of them, so nothing project-specific or secret, and nothing that runs on
+# its own. 0 turns the mount off (takes a rebuild).
+#CONTAINER_REFS=1
+
 # --- Codespaces --------------------------------------------------------------
 # The image for `--config plain` (multi-arch: amd64 and arm64). Repos with
 # no devcontainer.json get templates/devcontainer.json instead.
