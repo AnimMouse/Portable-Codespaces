@@ -97,6 +97,11 @@ before".
 - **The GitHub App on a real host** (phase 2): `github-login` with the
   registered app, then from a codespace a scoped token that reaches its own
   repository and is refused by another (docs/GITHUB-APP.md §6).
+- **Fixed 2026-12-20:** a stopped codespace made before the move to
+  `/mnt` could not start after `update` (the update deleted `data/signing`,
+  its mount source). Reproduced here with a codespace made by the old code;
+  `up` now recreates missing mount sources, and `rebuild` then moves it to
+  `/mnt`.
 - **A codespace made before the signing service**: `up` and `ssh-auth`
   should name it for `rebuild`; not exercised (no old container here).
 

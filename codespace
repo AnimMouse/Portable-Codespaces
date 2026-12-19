@@ -1128,6 +1128,23 @@ check_uid() {
   warn "$name's user $user has uid $cuid, but you are uid $(id -u): the editor may not be able to write the checkout or sign commits. Its image keeps $user's uid (updateRemoteUserUID false, or uid $(id -u) is taken there)"
 }
 
+# Docker checks a stopped container's bind-mount sources again when it
+# starts it, and refuses if one is gone. Ours are all folders under data/,
+# and one can vanish when a layout changes (data/signing, 2026-12-20) or
+# when cleaned by hand: recreated empty, so the codespace starts and says
+# what it lacks, rather than failing in `docker start`.
+restore_mount_sources() {
+  local cid src
+  cid=$(container_of "$1")
+  [ -n "$cid" ] || return 0
+  while IFS= read -r src; do
+    case "$src" in "$DATA"/*) ;; *) continue ;; esac
+    [ -e "$src" ] && continue
+    mkdir -p "$src"; chmod 700 "$src"
+    note "recreated $src, empty: $1's container mounts it, and Docker will not start it without"
+  done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$cid")
+}
+
 # Create or start: the shared path of up, new and rebuild.
 bring_up() {
   local name=$1; shift
@@ -1141,6 +1158,7 @@ bring_up() {
   while IFS= read -r ref; do
     [ -z "$ref" ] || docker image inspect "$ref" >/dev/null 2>&1 || new_bases+=("$ref")
   done < <(base_image_refs "$CONFIG_JSON")
+  restore_mount_sources "$name"
   note "starting $name (devcontainer up)"
   # --no-lockfile with a generated config: the CLI would otherwise write a
   # lockfile into the checkout's .devcontainer/ (NixOS sibling §8). Only `up`
@@ -1611,8 +1629,10 @@ start_sign_service() {
   sign_service_alive && return 0
   mkdir -p "$SHARED_AGENT"; chmod 700 "$SHARED_AGENT"
   # A service from before the move to /mnt/github: start_service kills it by
-  # its pid; its folder only served codespaces that need a rebuild anyway.
-  rm -rf "${OLD_SIGNING_DIR:?}"
+  # its pid. Its socket goes, but never its folder: a container made then
+  # still names it as a mount source, and Docker refuses to start a stopped
+  # container whose source is gone (found 2026-12-20 on the user's server).
+  rm -f "$OLD_SIGNING_DIR/sign.sock"
   start_service "signing service" "$SHARED_AGENT/service.pid" "$GITHUB_DIR/sign.sock" \
     "$SHARED_AGENT/sign.log" git-sign-service.py "CODESPACE_SIGN_STATE=$SHARED_AGENT"
 }
