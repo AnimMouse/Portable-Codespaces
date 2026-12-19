@@ -204,16 +204,15 @@ cd ~ && rm -rf /root/portable-codespaces
 | `./codespace status [name]` | caps, disk, usage, editor health |
 | `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |
 
-### Scoped GitHub tokens with your own GitHub App (being built)
+### Scoped GitHub tokens with your own GitHub App
 
-Instead of a PAT per codespace, a GitHub App you register once can give
-each codespace a token that reaches only its own repository, as in GitHub
-Codespaces. Optional, per server: a server where you never log in keeps
-using PATs. [docs/GITHUB-APP.md](docs/GITHUB-APP.md) has the design.
-
-**So far (phase 2 of 4), the server can log in and hand out the tokens,
-but codespaces do not use them yet:** git and `gh` inside still use the
-secrets' PAT.
+Instead of a PAT per codespace, a GitHub App you register once gives each
+codespace a token that reaches only its own repository, as in GitHub
+Codespaces: git, `gh` and `GITHUB_TOKEN` inside all use it, refreshed as
+needed. Optional, per server: a server where you never log in keeps using
+PATs. [docs/GITHUB-APP.md](docs/GITHUB-APP.md) has the design; extra
+repositories through `customizations.codespaces.repositories` are still
+to come.
 
 1. Register the app on GitHub with the settings in
    [docs/GITHUB-APP.md §4.1](docs/GITHUB-APP.md#41-the-app-by-hand-in-the-github-web-ui),
@@ -228,6 +227,12 @@ secrets' PAT.
    ./codespace github-login --status    # as whom, and until when
    ./codespace github-login --logout    # revoke this server's tokens, forget its login
    ```
+
+Once logged in, every codespace with a GitHub repository uses the app,
+the running ones at once. To keep one on a PAT (an organisation that has
+not installed your app, for example), put `GH_TOKEN=...` in its secrets
+(`secrets/<name>`, or `secrets/owners/<org>` for all of an org's) and
+`./codespace sync <name>`; `./codespace status <name>` says which it uses.
 
 Each server logs in on its own. Never copy `.portable-codespaces/` from
 one running server to another: each refresh replaces the login token, so

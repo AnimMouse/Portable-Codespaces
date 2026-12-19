@@ -9,9 +9,9 @@ carries over, what changes on a plain Ubuntu host, and in what order it is
 built here.
 
 **Status (2026-12-20):** phase 1, signing on the host, is built (CLAUDE.md
-§3). **Phase 2 is built** and run in the dev container against a strict
-mock GitHub (§6); a real login and a real scoped token are still to do.
-Phases 3 and 4 are planned here, not built. Facts marked *checked* were
+§3). **Phases 2 and 3 are built**, run in the dev container against a
+strict mock GitHub (§6); the user checked phase 2's login and broker on
+their server. Phase 4 is planned here, not built. Facts marked *checked* were
 read from GitHub's documentation or the sibling's source, or verified on its
 VM; facts marked **verify** must be confirmed here, on a real Ubuntu host,
 and the design bends if they turn out false.
@@ -228,6 +228,16 @@ after the container exists: the source repository (from the checkout's
 repositories (§4.7). `rm`, `rebuild` and `gc` drop it. Nothing in a request
 can widen it.
 
+**Before the container exists** (added here 2026-12-20; the sibling has no
+token there): `up` also writes `name-<codespace>.json` and asks the broker,
+as the host, for its token (`GET /token?for=name-<codespace>`; a codespace
+asking with `for=` is refused, as it could name another's). That token
+clones a private repository on the host, scoped to just that repository,
+and reaches the lifecycle commands (`postCreateCommand` and the rest)
+through `--secrets-file` as `GITHUB_TOKEN`, as a PAT does. It is also the
+one saved in `~/.codespace-secrets`, the fallback when the broker cannot
+answer. `rm` revokes it with the codespace.
+
 **Refresh**: under `flock` on `data/broker/refresh.lock`, refresh the
 account token when near expiry, write the rotated refresh token by rename,
 then use it. Scoped tokens are cached per permission group until a few
@@ -259,11 +269,11 @@ asked for which repository, never a token.
   (`/etc/profile.d/portable-codespaces.sh`; on failure the saved one
   stays). Only a process running for more than 8 hours holds a stale one;
   git and gh are unaffected, as they ask per operation.
-- **The clients live in `/mnt/github`**, copied there from `lib/` by the
-  CLI, rather than into each container at create as today (the sibling's
-  layout). Then `codespace update` reaches every codespace at once without
-  a `sync`, and a codespace cannot change what other codespaces run. The
-  signing client moves there too.
+- **The clients are copied into each container** by `up` and `sync`, as
+  before, rather than served from `/mnt/github` as in the sibling: `up`
+  runs on every start anyway, and an old container (no `/mnt/github`)
+  still gets them. Revisit if `update` reaching running codespaces without
+  `up` matters.
 - An image without curl cannot reach the broker: the helper says so, and a
   PAT in the secrets still works.
 
@@ -424,7 +434,7 @@ Each ships on its own and leaves the system working.
    read-only; a plain container with the folder mounted and no entitlement
    refused; `rebuild` revoked the old container's token and the new one got
    its own; `rm` revoked; `--logout` revoked and forgot the login.
-   `tests/broker.sh` (24 cases) covers rotation, caching, grouping,
+   `tests/broker.sh` (24 cases then, 27 with phase 3's `for=` and name revocation) covers rotation, caching, grouping,
    read-only, owner/*, replanning, revocation, a lapsed login, eight
    concurrent requests making one refresh, no token in the log, and the
    loopback-only test override.
@@ -434,10 +444,31 @@ Each ships on its own and leaves the system working.
    then `git ls-remote` and `git push --dry-run` with that token to its own
    repository (accepted) and to another (403); and §4.2's question on how
    many logins GitHub keeps alive per user.
-3. **Codespaces switch.** The token table (§4.5), the credential helper
-   and gh shim asking the broker, `GITHUB_TOKEN` from the broker, the
-   clients served from `/mnt/github`, `github_auth` in `status`. Only on
-   logged-in hosts, only for codespaces with no token in their secrets.
+3. **Codespaces switch. Built 2026-12-20.** The token table (§4.5), with
+   `tests/secrets.sh` rows for it; the pre-create token (§4.3); the
+   credential helper and the gh shim asking the broker in app mode
+   (`/etc/portable-codespaces-github`); a fresh `GITHUB_TOKEN` in every
+   login shell; `useHttpPath`; the dotfiles fetched with the account token
+   (§4.8); `github_auth` in `status`; `sync` switching between app and PAT
+   mode, revoking what it drops; `github-login` switching running
+   codespaces.
+
+   *Run in the dev container* against the mock, with a real codespace: a
+   `new` codespace (no repository) got no token and said why, and once it
+   had an `origin` its `up` gave an app token while the dev container's own
+   `GITHUB_TOKEN` stayed out; inside, git got a fresh scoped token for its
+   repository and, for another, the broker's reason then the saved token;
+   gitlab.com got nothing; each login shell's `GITHUB_TOKEN` was fresh, not
+   the saved one; the gh shim replaced a stale `GITHUB_TOKEN` and left a
+   `GH_TOKEN` override alone; a PAT added to its secrets and `sync`
+   switched it to PAT mode (git got the PAT, its entitlements dropped and
+   revoked), and removing it switched back; `rm` revoked the rest: 4 tokens
+   issued, 4 revoked, none in the log.
+
+   *Still to do on a real host:* `git push` and `gh pr list` in a codespace
+   on the app; a private repository cloned by `up` with the pre-create
+   token; a private dotfiles repository with the account token; a
+   codespace past 8 hours.
 4. **Parity.** Extra repositories with approval, one token per permission
    set, read-only where you cannot push, revocation on `rm`, `rebuild`,
    `gc` and `uninstall`.

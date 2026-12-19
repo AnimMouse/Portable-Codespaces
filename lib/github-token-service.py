@@ -16,13 +16,18 @@ name the real caller), as systemd's Accept=yes does on NixOS.
                  a gh shim needs, readable with nothing but curl. With
                  ?repo=owner/name, the token for that repository; without,
                  the one for the codespace's own. Asked from the host itself,
-                 the account-wide token (for `up`'s clone of a private repo)
+                 the account-wide token (for the dotfiles fetch); or, with
+                 ?for=name-<codespace>, the token for the entitlement `up`
+                 writes under that name before the container exists, which
+                 clones the repository and reaches the lifecycle commands
+                 through --secrets-file
     GET /whoami  which codespace and repositories this caller is entitled to,
                  and the cached tokens' expiry; never a token itself
-    POST /revoke?container=<id>
+    POST /revoke?container=<id or name-<codespace>>
                  from the host only, never from a codespace: revoke that
-                 container's tokens at GitHub and forget them. `codespace`
-                 calls it when a container goes (`rm`, `rebuild`, `gc`)
+                 entitlement's tokens at GitHub and forget them. `codespace`
+                 calls it when a container or codespace goes (`rm`,
+                 `rebuild`, `gc`)
 
 Who is asking is read from the kernel, never from the request: the
 connecting process's pidfd gives its PID, its cgroup names its Docker
@@ -90,6 +95,10 @@ MARGIN = 300
 # replans at once.
 PLAN_TTL = 8 * 3600
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.*-]+$")
+# An entitlement's key: a container's full ID, or name-<codespace> for the
+# one `up` writes before the container exists (codespace names are
+# lowercase letters, digits and '-').
+KEY = re.compile(r"^(?:[0-9a-f]{64}|name-[a-z0-9][a-z0-9-]{0,62})$")
 LOGIN_NEEDED = (
     "this server's GitHub App login has lapsed, was revoked, or never happened.\n"
     "On the server, run: ./codespace github-login\n"
@@ -502,16 +511,24 @@ def main():
         if route == ("POST", "/revoke"):
             if cid is not None:
                 raise Refusal(403, "revocation is for the host, not for a codespace\n")
-            ids = [i for i in query.get("container", [])
-                   if re.fullmatch(r"[0-9a-f]{64}", i)]
+            ids = [i for i in query.get("container", []) if KEY.match(i)]
             if not ids:
-                raise Refusal(400, "POST /revoke?container=<full container id>\n")
+                raise Refusal(400, "POST /revoke?container=<full container id or name-<codespace>>\n")
             with open(os.path.join(STATE, "lock"), "w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 n = sum(revoke_container(i) for i in ids)
             respond(200, f"revoked {n}\n")
             return
-        if cid is None:
+        if "for" in query:
+            # The host asking on a codespace's behalf, before its container
+            # exists. Never a codespace: it could name another's entitlement.
+            if cid is not None:
+                raise Refusal(403, "?for= is for the host, not for a codespace\n")
+            key = query["for"][0]
+            if not KEY.match(key) or path != "/token":
+                raise Refusal(400, "GET /token?for=<container id or name-<codespace>>\n")
+            cid = key
+        elif cid is None:
             # The host user is trusted, and owns the refresh token anyway; it
             # must be this broker that answers it, since a second client
             # refreshing on its own would rotate this one's refresh token out.
@@ -529,6 +546,8 @@ def main():
             return
         ent_path = os.path.join(ENTITLEMENTS, f"{cid}.json")
         ent = read_json(ent_path)
+        if ent is None and cid.startswith("name-"):
+            raise Refusal(404, f"no entitlement {cid}: `codespace up` writes it\n")
         if ent is None:
             raise Refusal(403, "this codespace has no entitlement: on the server, run ./codespace up <name> "
                           "(after ./codespace github-login)\n")

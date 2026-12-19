@@ -17,6 +17,9 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 CONF_DIR="$T/conf"
 SECRETS="$CONF_DIR/secrets"
+# Computed from the real install's folder when the CLI was sourced: a login
+# there must not change what this test sees.
+GITHUB_APP_DIR="$CONF_DIR/github-app"
 mkdir -p "$SECRETS" "$T/bin"
 # A `gh` that is logged in, for step 5 of the token order.
 printf '#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo gh-login-token\n' > "$T/bin/gh"
@@ -114,6 +117,57 @@ GH_TOKEN='' GITHUB_TOKEN='' stage
 want "$T/out" GITHUB_TOKEN gh-login-token; want "$T/out" GH_TOKEN -absent
 pass=$((pass + 1))
 [ "$(staged_token "$T/out")" = gh-login-token ] || fail "staged_token"
+pass=$((pass + 1))
+
+# --- The GitHub App, step 3 (docs/GITHUB-APP.md §4.5), with the broker
+# stubbed: it records each call and answers with a dummy token, or fails.
+app_token() {
+  echo "$1 $2" >> "$T/app-calls"
+  [ -z "${APP_FAIL:-}" ] || return 1
+  echo app-scoped-token
+}
+mkdir -p "$GITHUB_APP_DIR"; echo r0 > "$GITHUB_APP_DIR/refresh_token"
+
+# Logged in, nothing in the secrets: the app's token as GITHUB_TOKEN, for
+# the codespace's repository, never the host's environment or gh login.
+reset; rm -f "$T/app-calls"
+GH_TOKEN=env-gh GITHUB_TOKEN=env-github stage owner/repo
+want "$T/out" GITHUB_TOKEN app-scoped-token; want "$T/out" GH_TOKEN -absent
+[ "$GITHUB_AUTH" = app ] || fail "GITHUB_AUTH is $GITHUB_AUTH, want app"
+[ "$(cat "$T/app-calls")" = "demo owner/repo" ] || fail "app_token called with: $(cat "$T/app-calls")"
+pass=$((pass + 1))
+
+# A token in the secrets keeps the codespace on it; the app is not asked.
+for tok in GH_TOKEN GITHUB_TOKEN; do
+  reset; rm -f "$T/app-calls"
+  F=repos/owner/repo secrets "$tok=s-pat"
+  stage owner/repo
+  want "$T/out" "$tok" s-pat
+  [ "$GITHUB_AUTH" = secrets ] || fail "$tok in secrets: GITHUB_AUTH is $GITHUB_AUTH"
+  [ ! -e "$T/app-calls" ] || fail "$tok in secrets: the app was asked"
+  pass=$((pass + 1))
+done
+
+# The app failing gives no token, rather than the unscoped ones below it.
+reset; rm -f "$T/app-calls"
+APP_FAIL=1 GH_TOKEN=env-gh GITHUB_TOKEN=env-github stage owner/repo
+want "$T/out" GITHUB_TOKEN -absent; want "$T/out" GH_TOKEN -absent
+[ "$GITHUB_AUTH" = none ] || fail "app failing: GITHUB_AUTH is $GITHUB_AUTH"
+pass=$((pass + 1))
+
+# No repository to scope to (a `new` codespace): no token either.
+reset; rm -f "$T/app-calls"
+GH_TOKEN=env-gh stage
+want "$T/out" GITHUB_TOKEN -absent; want "$T/out" GH_TOKEN -absent
+[ ! -e "$T/app-calls" ] || fail "no repository: the app was asked"
+pass=$((pass + 1))
+
+# Logged out again: the environment, as before.
+rm -rf "$GITHUB_APP_DIR"
+reset
+GH_TOKEN=env-gh stage owner/repo
+want "$T/out" GH_TOKEN env-gh
+[ "$GITHUB_AUTH" = environment ] || fail "logged out: GITHUB_AUTH is $GITHUB_AUTH"
 pass=$((pass + 1))
 
 # --- What reaches the codespace: never DOTFILES_TOKEN; any value literal.

@@ -139,21 +139,33 @@ Carried over from the NixOS sibling §8:
   file, `repos/<o>/<r>.secrets`, `<name>.secrets`) is moved in once by
   `migrate_secrets`, never over an existing file.
 - GitHub tokens keep the name they were given (the Sprites-Codespaces table,
-  adopted by the user 2026-12-14, replacing "one token under both names"):
+  adopted by the user 2026-12-14, replacing "one token under both names"),
+  with the GitHub App inserted as step 3 (2026-12-20):
   1. `GH_TOKEN` in the secrets → `GH_TOKEN`
   2. `GITHUB_TOKEN` in the secrets → `GITHUB_TOKEN`
-  3. `GH_TOKEN` in the host's environment → `GH_TOKEN`
-  4. `GITHUB_TOKEN` in the host's environment → `GITHUB_TOKEN`
-  5. `gh auth token` on the host → `GITHUB_TOKEN`
+  3. the GitHub App, on a host that ran `github-login` → `GITHUB_TOKEN`,
+     scoped to the codespace's repository
+  4. `GH_TOKEN` in the host's environment → `GH_TOKEN`
+  5. `GITHUB_TOKEN` in the host's environment → `GITHUB_TOKEN`
+  6. `gh auth token` on the host → `GITHUB_TOKEN`
 
   git's helper and `gh` read `GH_TOKEN` first, so a lower step must never
   place a `GH_TOKEN` over a higher `GITHUB_TOKEN`: the environment is used
   only when the secrets set neither name, and `gh` only when nothing above
-  did. Empty counts as unset. `tests/secrets.sh` covers the table.
+  did. A logged-in host never falls through from step 3 to the unscoped
+  ones: no repository, or the app failing, means no token. Empty counts as
+  unset. `up` records which step gave the token
+  (`data/state/<name>/github_auth`: app, secrets, environment, gh, none),
+  `status <name>` shows it. `tests/secrets.sh` covers the table.
 - A git credential helper (`lib/git-credential-codespace`), set at system
-  level in the container for `https://github.com` only, gives git
-  `GH_TOKEN`, else `GITHUB_TOKEN`. It reads `~/.codespace-secrets` before the
-  environment, so a process started before a `sync` gets the new token.
+  level in the container for `https://github.com` only, with
+  `useHttpPath`, gives git `GH_TOKEN`; else, in app mode, a fresh token from
+  the broker for the repository git names; else `GITHUB_TOKEN`. It reads
+  `~/.codespace-secrets` before the environment, so a process started
+  before a `sync` gets the new token. In app mode a `gh` shim
+  (`lib/gh-codespace`, linked at `/usr/local/bin/gh` over nothing but a
+  link) fetches a fresh `GITHUB_TOKEN` per run, and every login shell
+  fetches one too, as app tokens last 8 hours.
 - `DOTFILES_TOKEN` is stored but never exported.
 - **Commits are signed on the host; no codespace ever holds an agent**
   (the NixOS sibling's signing service, ported 2026-12-16 at the user's
@@ -216,7 +228,13 @@ Carried over from the NixOS sibling §8:
   `data/github/token.sock` (state in `data/broker/`, never mounted),
   entitlements written by `up` and dropped, with their tokens revoked, by
   `rm`, by `uninstall` and, for containers that are gone (`rebuild`), at
-  the next `up`. Codespaces do not use the tokens yet (phase 3).
+  the next `up`. **Phase 3 built 2026-12-20**: codespaces use the tokens
+  (the token table above). Before the container exists, `up` writes a
+  `name-<codespace>` entitlement and mints its token on the host (`GET
+  /token?for=`, host only), so the clone and the lifecycle commands get a
+  scoped token as they would a PAT; the sibling has no token there.
+  `sync` switches a codespace between app and PAT mode and revokes what it
+  no longer uses; `github-login` switches running codespaces over.
 - **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
   signing, the credential helper and `init.defaultBranch main` are all set at
   system level by `lib/container-setup`, so a user's dotfiles can still

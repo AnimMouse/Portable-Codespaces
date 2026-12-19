@@ -11,13 +11,13 @@ was verified, and what is open.
 | 1 — Foundation (host mode, caps, wrapper, lifecycle) | **Done.** Verified on real x86_64 and arm64 VMs. Pi and a production VPS still to run |
 | 2 — Identity (secrets, token, dotfiles, ssh-auth, sync) | **Done.** Verified by the user on their DigitalOcean droplet |
 | 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; `backup`/`restore` and `gc` still to do |
-| GitHub App (from the NixOS sibling) | `docs/GITHUB-APP.md`. Phase 1, signing on the host, **built**; phase 2, `github-login` and the broker, **built 2026-12-20**, run against a mock, real host next; phase 3, codespaces use the tokens, **next**; phase 4, parity |
+| GitHub App (from the NixOS sibling) | `docs/GITHUB-APP.md`. Phase 1, signing on the host, **built**; phase 2, `github-login` and the broker, **built and checked by the user on their server** (2026-12-20); phase 3, codespaces use the tokens, **built 2026-12-20**, run against a mock, real host next; phase 4, parity, **next** |
 | Isolated mode | Deferred until there is a use case (CLAUDE.md §9) |
 
 Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace
 $(ls lib/* | grep -v '\.py$') tests/*.sh`, `PYTHONPYCACHEPREFIX=$(mktemp -d)
-python3 -m py_compile lib/*.py tests/*.py`, `tests/broker.sh` (24 cases), `tests/wrapper.sh` (51 cases),
-`tests/secrets.sh` (20),
+python3 -m py_compile lib/*.py tests/*.py`, `tests/broker.sh` (27 cases), `tests/wrapper.sh` (51 cases),
+`tests/secrets.sh` (26),
 `tests/apt.sh` (8). None needs Docker.
 
 ## What exists
@@ -94,9 +94,9 @@ before".
 - **`COMMIT_SIGNING`, the signing service and the secrets migration on the
   user's server**, with a real forwarded agent from Windows and "Verified"
   on GitHub. They arrive with the next `codespace update` there.
-- **The GitHub App on a real host** (phase 2): `github-login` with the
-  registered app, then from a codespace a scoped token that reaches its own
-  repository and is refused by another (docs/GITHUB-APP.md §6).
+- **The GitHub App on a real host, phase 3** (docs/GITHUB-APP.md §6):
+  `git push` and `gh` in a codespace on the app, a private clone with the
+  pre-create token, private dotfiles, a codespace past 8 hours.
 - **Fixed 2026-12-20:** a stopped codespace made before the move to
   `/mnt` could not start after `update` (the update deleted `data/signing`,
   its mount source). Reproduced here with a codespace made by the old code;

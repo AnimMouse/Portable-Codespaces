@@ -632,16 +632,23 @@ secret_value() {
 #   secrets/repos/<owner>/<repo>   every codespace of that repo
 #   secrets/<name>                 this codespace only
 # Then the GitHub token(s), each under the name it was given (the
-# Sprites-Codespaces table, adopted 2026-12-14):
+# Sprites-Codespaces table, adopted 2026-12-14, with the GitHub App added
+# 2026-12-20, docs/GITHUB-APP.md §4.5):
 #   1. GH_TOKEN in the secrets       -> GH_TOKEN
 #   2. GITHUB_TOKEN in the secrets   -> GITHUB_TOKEN
-#   3. GH_TOKEN in this environment  -> GH_TOKEN
-#   4. GITHUB_TOKEN in this env      -> GITHUB_TOKEN
-#   5. `gh auth token` on this host  -> GITHUB_TOKEN
+#   3. the GitHub App, on a host     -> GITHUB_TOKEN, scoped to the repo
+#      that ran github-login
+#   4. GH_TOKEN in this environment  -> GH_TOKEN
+#   5. GITHUB_TOKEN in this env      -> GITHUB_TOKEN
+#   6. `gh auth token` on this host  -> GITHUB_TOKEN
 # gh and the credential helper read GH_TOKEN first, so a lower step must
 # never place a GH_TOKEN over a higher GITHUB_TOKEN: the environment is used
 # only when the secrets set neither name, and gh only when nothing above did.
-# Prints which files and which names were used, never a value.
+# A logged-in host never falls through from 3: its environment's tokens and
+# its gh login are unscoped, which is what the app replaces. Sets
+# GITHUB_AUTH to where the token came from (app, secrets, environment, gh,
+# none). Prints which files and which names were used, never a value.
+GITHUB_AUTH=none
 stage_secrets() {
   local name=$1 out=$2 key=${3:-} f used=""
   local -a files=("$SECRETS/all")
@@ -665,7 +672,8 @@ stage_secrets() {
   mv "$out.tmp" "$out"; chmod 600 "$out"
   note "secrets from secrets/:${used:- (none)}${key:+ (repo $key)}"
 
-  local s_gh s_github gh_tok="" from_gh="" from_github=""
+  local s_gh s_github gh_tok="" from_gh="" from_github="" app_tok=""
+  GITHUB_AUTH=none
   s_gh=$(secret_value GH_TOKEN "$out" || true)
   s_github=$(secret_value GITHUB_TOKEN "$out" || true)
   grep -vE '^(GH_TOKEN|GITHUB_TOKEN)=' "$out" > "$out.tmp" || true
@@ -673,15 +681,27 @@ stage_secrets() {
   if [ -n "$s_gh" ] || [ -n "$s_github" ]; then
     [ -z "$s_gh" ]     || { printf 'GH_TOKEN=%s\n' "$s_gh" >> "$out"; from_gh="the secrets"; }
     [ -z "$s_github" ] || { printf 'GITHUB_TOKEN=%s\n' "$s_github" >> "$out"; from_github="the secrets"; }
+    GITHUB_AUTH=secrets
+  elif github_logged_in; then
+    if [ -z "$key" ]; then
+      note "this host uses the GitHub App, and $name has no GitHub repository to scope a token to: no token inside (a PAT in secrets/$name would give one)"
+    elif app_tok=$(app_token "$name" "$key"); then
+      printf 'GITHUB_TOKEN=%s\n' "$app_tok" >> "$out"
+      from_github="the GitHub App, scoped to $key"; GITHUB_AUTH=app
+    else
+      warn "the GitHub App gave no token for $name (above); no token inside until that is fixed, or a PAT in its secrets"
+    fi
   elif [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
     [ -z "${GH_TOKEN:-}" ]     || { printf 'GH_TOKEN=%s\n' "$GH_TOKEN" >> "$out"; from_gh="the environment"; }
     [ -z "${GITHUB_TOKEN:-}" ] || { printf 'GITHUB_TOKEN=%s\n' "$GITHUB_TOKEN" >> "$out"; from_github="the environment"; }
+    GITHUB_AUTH=environment
   else
     ! command -v gh >/dev/null || gh_tok=$(gh auth token 2>/dev/null || true)
-    [ -z "$gh_tok" ] || { printf 'GITHUB_TOKEN=%s\n' "$gh_tok" >> "$out"; from_github="this host's gh login"; }
+    [ -z "$gh_tok" ] || { printf 'GITHUB_TOKEN=%s\n' "$gh_tok" >> "$out"; from_github="this host's gh login"; GITHUB_AUTH=gh; }
   fi
   if [ -z "$from_gh$from_github" ]; then
-    note "no GitHub token (secrets, environment or gh): private repos and git push will not work inside"
+    github_logged_in \
+      || note "no GitHub token (secrets, environment or gh): private repos and git push will not work inside"
   elif [ -n "$from_gh" ]; then
     note "GitHub token: GH_TOKEN from $from_gh${from_github:+ (GITHUB_TOKEN from $from_github is also set, but GH_TOKEN is the one git and gh use)}"
   else
@@ -737,13 +757,16 @@ stage_identity() {
     auto) [ ! -s "$SHARED_AGENT/signing.pub" ] || signing=1 ;;
   esac
   sput "$name" signing "$signing"
+  sput "$name" github_auth "$GITHUB_AUTH"
   resolve_apt_mirror
   {
     printf 'GIT_NAME=%q\nGIT_EMAIL=%q\nTIMEZONE=%q\nSIGNING=%s\nCODESPACE_NAME=%q\n' \
       "${GIT_NAME:-}" "${GIT_EMAIL:-}" "${TIMEZONE:-}" "$signing" "$name"
     printf 'APT_MAIN=%q\nAPT_SECURITY=%q\n' "$APT_MAIN" "$APT_SECURITY"
+    printf 'GITHUB_AUTH=%q\n' "$GITHUB_AUTH"
   } > "$STAGE/in/config.sh"
-  cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$LIB/git-sign-codespace" "$STAGE/in/"
+  cp "$LIB/container-setup" "$LIB/git-credential-codespace" "$LIB/git-sign-codespace" \
+     "$LIB/gh-codespace" "$STAGE/in/"
 }
 
 # Streams the staged files into the container as a tar on stdin, so no value
@@ -782,7 +805,16 @@ fetch_dotfiles() {
   DOTFILES_ARGS=()
   [ -n "${DOTFILES_REPOSITORY:-}" ] || return 0
   local dir="$DATA/dotfiles/$name" token url
-  token=$(secret_value DOTFILES_TOKEN "$merged" || staged_token "$merged")
+  # On a host using the GitHub App, the codespace's token reaches only its
+  # own repository, not the dotfiles': the host's account token does
+  # (docs/GITHUB-APP.md §4.8). It is used here, for this one fetch.
+  if ! token=$(secret_value DOTFILES_TOKEN "$merged"); then
+    if [ "$GITHUB_AUTH" = app ] || { github_logged_in && [ "$GITHUB_AUTH" = none ]; }; then
+      token=$(broker_call GET /token) || token=""
+    else
+      token=$(staged_token "$merged")
+    fi
+  fi
   if [ ! -d "$dir/.git" ]; then
     url=$(repo_url "$DOTFILES_REPOSITORY")
     note "fetching dotfiles from $url"
@@ -1219,7 +1251,7 @@ bring_up() {
   verify_container "$name" "$(jq -r '.containerId' <<< "$result")"
   check_uid "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
-  write_entitlement "$name" "$(jq -r '.containerId' <<< "$result")"
+  apply_entitlement "$name" "$(jq -r '.containerId' <<< "$result")"
   record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
   local cid; cid=$(jq -r '.containerId' <<< "$result")
   if [ "$(sget "$name" signing)" = 1 ] && ! has_github_mount "$cid"; then
@@ -1279,7 +1311,7 @@ cmd_up() {
     rm -f "$merged"
     if ! git_with_token "$token" clone --quiet -- "$url" "$WORKSPACES/$name"; then
       # Give the port back, but only for a codespace this call created.
-      [ "$fresh" = 0 ] || rm -rf "${STATE:?}/$name"
+      [ "$fresh" = 0 ] || { drop_entitlement "name-$name"; rm -rf "${STATE:?}/$name"; }
       die "git clone failed"
     fi
   fi
@@ -1340,6 +1372,7 @@ cmd_rm() {
   [ -n "$name" ] || usage
   require_codespace "$name"
   local cid; cid=$(container_of "$name")
+  drop_entitlement "name-$name"
   if [ -n "$cid" ]; then
     drop_entitlement "$(docker inspect -f '{{.Id}}' "$cid")"
     docker rm -f "$cid" >/dev/null
@@ -1443,6 +1476,7 @@ cmd_status() {
     echo "name:      $1"
     echo "source:    $(sget "$1" source)"
     echo "container: $(container_status "$1")"
+    echo "github:    $(github_auth_label "$1")"
     echo "port:      127.0.0.1:$port"
     if editor_healthy "$port"; then echo "editor:    answering"; else echo "editor:    not answering"; fi
     return 0
@@ -1830,36 +1864,73 @@ drop_entitlement() {
 }
 
 # Entitlements of containers that no longer exist (`rebuild` replaced them,
-# or they were removed by hand), dropped as `rm` would.
+# or they were removed by hand), dropped as `rm` would. Only container IDs:
+# a name-<codespace> entitlement goes with its codespace.
 prune_entitlements() {
-  local f cid live
+  local f key live
   live=$(docker ps -aq --no-trunc --filter "label=$LABEL" 2>/dev/null) || return 0
   for f in "$BROKER"/entitlements/*.json; do
     [ -f "$f" ] || continue
-    cid=$(basename "$f" .json)
-    grep -qxF "$cid" <<< "$live" || drop_entitlement "$cid"
+    key=$(basename "$f" .json)
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || continue
+    grep -qxF "$key" <<< "$live" || drop_entitlement "$key"
   done
 }
 
-# What this codespace's container may ask the broker for: its own
-# repository, with the default permissions (phase 2; extra repositories from
-# customizations.codespaces.repositories come in phase 4). Written by rename.
-write_entitlement() {
-  local name=$1 cid=$2 key tmp
-  github_logged_in || return 0
-  has_github_mount "$cid" || { note "$name was made before /mnt/github, so it cannot ask for GitHub App tokens until codespace rebuild $name"; return 0; }
-  key=$(codespace_repo_key "$name")
-  if [ -z "$key" ]; then
-    note "$name has no GitHub repository, so no GitHub App token"
-    return 0
-  fi
+# What a codespace may ask the broker for: its own repository, with the
+# default permissions (extra repositories from
+# customizations.codespaces.repositories come in phase 4), under a key: a
+# container's full ID, or name-<codespace> for the one written before the
+# container exists. Written by rename.
+put_entitlement() {
+  local key=$1 name=$2 repo=$3 tmp
   start_broker
-  prune_entitlements
   tmp=$(mktemp "$BROKER/entitlements/.XXXXXX")
-  jq -n --arg n "$name" --arg r "$key" --argjson d "$SOURCE_PERMISSIONS" \
+  jq -n --arg n "$name" --arg r "$repo" --argjson d "$SOURCE_PERMISSIONS" \
     '{codespace: $n, source: $r, repositories: {($r): $d}}' > "$tmp"
   chmod 600 "$tmp"
-  mv "$tmp" "$BROKER/entitlements/$cid.json"
+  mv "$tmp" "$BROKER/entitlements/$key.json"
+}
+
+# A token for the codespace's own repository, minted on the host before its
+# container exists: `up` clones with it, and the lifecycle commands get it
+# through --secrets-file, as they would a PAT. Fails, with the broker's
+# reason on stderr, when the app cannot give one.
+app_token() {
+  local name=$1 repo=$2
+  put_entitlement "name-$name" "$name" "$repo"
+  broker_call GET "/token?for=name-$name"
+}
+
+# After `up` or `sync`: in app mode the container may ask the broker itself
+# (for git and gh, fresh each time); otherwise it may not, and anything it
+# had is revoked (a PAT added to its secrets, or a logout, since).
+apply_entitlement() {
+  local name=$1 cid=$2 key
+  if [ "$(sget "$name" github_auth)" != app ]; then
+    drop_entitlement "name-$name"
+    drop_entitlement "$cid"
+    return 0
+  fi
+  if ! has_github_mount "$cid"; then
+    note "$name was made before /mnt/github, so git and gh inside keep the token from up, good for 8 hours, until codespace rebuild $name"
+    return 0
+  fi
+  key=$(codespace_repo_key "$name")
+  prune_entitlements
+  put_entitlement "$cid" "$name" "$key"
+}
+
+# Where a codespace's GitHub token comes from, for `status`.
+github_auth_label() {
+  case "$(sget "$1" github_auth)" in
+    app) echo "the GitHub App, scoped to $(codespace_repo_key "$1")" ;;
+    secrets) echo "a token in its secrets (a PAT)" ;;
+    environment) echo "this host's GH_TOKEN or GITHUB_TOKEN" ;;
+    gh) echo "this host's gh login" ;;
+    none) echo "none" ;;
+    *) echo "unknown until its next up" ;;
+  esac
 }
 
 # A GitHub API call with a token from the broker, the token passed to curl
@@ -1962,14 +2033,15 @@ cmd_github_login() {
     warn "the app is not installed anywhere yet: on GitHub, open the app's settings, Install App, your account, All repositories"
   fi
   start_broker
-  # Running codespaces get their entitlement now; the rest at their next up.
-  local d n cid
+  # Running codespaces move to the app now, as `sync` would move them; the
+  # rest at their next up. One with a token in its secrets stays on it.
+  local d n
   for d in "$STATE"/*/; do
     [ -d "$d" ] || continue
     n=$(basename "$d")
     [ "$(container_status "$n")" = running ] || continue
-    cid=$(container_of "$n")
-    write_entitlement "$n" "$(docker inspect -f '{{.Id}}' "$cid")"
+    note "$n:"
+    ( cmd_sync "$n" ) || warn "could not switch $n over; codespace sync $n to retry"
   done
 }
 
@@ -2000,6 +2072,7 @@ github_logout() {
   stop_broker
   rm -f "$GITHUB_APP_DIR/refresh_token" "$BROKER"/*.json "$BROKER"/entitlements/*.json
   note "this host is logged out of the GitHub App, and the codespaces' tokens are revoked"
+  note "codespaces go back to the secrets' PAT, or the host's token, at their next up or sync"
   note "the app's authorisation on GitHub stays, for your other hosts; revoking it there (Settings, Applications, Authorized GitHub Apps) logs out every host at once"
 }
 
@@ -2013,6 +2086,7 @@ cmd_sync() {
   [ "$(container_status "$name")" = running ] || die "$name is not running: codespace up $name"
   stage_identity "$name"
   push_identity "$name" "$(container_of "$name")"
+  apply_entitlement "$name" "$(docker inspect -f '{{.Id}}' "$(container_of "$name")")"
   note "synced secrets and config into $name (open a new terminal to see them)"
 }
 

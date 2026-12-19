@@ -156,6 +156,24 @@ pass=$((pass + 1))
 [ "$(ask http://host/nope)" = 404 ] || fail "an unknown route"
 pass=$((pass + 1))
 
+# Before a container exists, the host asks for a codespace's token by the
+# name entitlement `up` wrote, and revokes it by that name.
+printf '{"codespace":"demo","source":"tester/app","repositories":{"tester/app":{"contents":"write","metadata":"read"}}}' \
+  > "$T/broker/entitlements/name-demo.json"
+if [ "$(ask 'http://host/token?for=name-demo')" != 200 ] || ! grep -q '^ghu_scoped_' "$T/body"; then
+  fail "the host gets a name entitlement's token: $(cat "$T/body")"
+fi
+named=$(cat "$T/body")
+[ "$(stats ".scoped[\"$named\"].repositories[0]")" = app ] || fail "the name entitlement's token covers its repository"
+pass=$((pass + 1))
+[ "$(ask 'http://host/token?for=name-nobody')" = 404 ] || fail "an unknown name entitlement: $(cat "$T/body")"
+[ "$(ask 'http://host/token?for=../etc')" = 400 ] || fail "a bad key: $(cat "$T/body")"
+pass=$((pass + 1))
+[ "$(ask -X POST 'http://host/revoke?container=name-demo')" = 200 ] \
+  && [ "$(stats "[.revoked[] | select(. == \"$named\")] | length")" = 1 ] \
+  || fail "revoking by name: $(cat "$T/body")"
+pass=$((pass + 1))
+
 # Eight requests at once with no cached account token: exactly one refresh,
 # or the others' refresh tokens would be dead (the lock, sibling §4.3).
 rm -f "$T/broker/account.json"

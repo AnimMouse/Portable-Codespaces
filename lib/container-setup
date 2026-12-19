@@ -7,9 +7,11 @@
 #   <dir>/secrets.sh                 export lines, written to the user's
 #                                    ~/.codespace-secrets (0600)
 #   <dir>/config.sh                  GIT_NAME, GIT_EMAIL, TIMEZONE, SIGNING,
-#                                    CODESPACE_NAME
+#                                    CODESPACE_NAME, APT_*, GITHUB_AUTH
 #   <dir>/git-sign-codespace         installed to /usr/local/bin
 #   <dir>/git-credential-codespace   installed to /usr/local/bin
+#   <dir>/gh-codespace               installed to /usr/local/bin, and linked
+#                                    as gh ahead of the real one
 #
 # POSIX sh, because the image may have no bash. Secret values are only ever
 # in files here, never in a command line (CLAUDE.md §8).
@@ -41,6 +43,20 @@ EOF
 if [ -n "${TIMEZONE:-}" ]; then
   echo "export TZ='$TIMEZONE'" >> /etc/profile.d/portable-codespaces.sh
 fi
+# With the GitHub App, a fresh GITHUB_TOKEN from the host's broker for every
+# shell, over the one saved at up: it lasts 8 hours, and tools that read it
+# once (a Claude Code session, a script) would otherwise go stale in a
+# long-lived codespace. On failure the saved one stays. git and gh do not
+# depend on this: they ask the broker per operation.
+if [ "${GITHUB_AUTH:-}" = app ]; then
+  cat >> /etc/profile.d/portable-codespaces.sh <<'PROFILE'
+if [ -S /mnt/github/token.sock ] && command -v curl >/dev/null 2>&1; then
+  _cs_token=$(curl -sf --max-time 5 --unix-socket /mnt/github/token.sock http://host/token 2>/dev/null) \
+    && [ -n "$_cs_token" ] && export GITHUB_TOKEN="$_cs_token"
+  unset _cs_token
+fi
+PROFILE
+fi
 chmod 0644 /etc/profile.d/portable-codespaces.sh
 if [ -f /etc/bash.bashrc ] && ! grep -q portable-codespaces /etc/bash.bashrc; then
   printf '\n# Portable-Codespaces\n[ -r /etc/profile.d/portable-codespaces.sh ] && . /etc/profile.d/portable-codespaces.sh\n' \
@@ -68,6 +84,31 @@ if [ -n "${APT_MAIN:-}" ] || [ -n "${APT_SECURITY:-}" ]; then
   done
 fi
 
+# --- The GitHub App: which way this codespace gets its token --------------------
+# Read by the credential helper and the gh shim: only in app mode do they ask
+# the broker. Otherwise they use the token in the secrets, as before.
+if [ "${GITHUB_AUTH:-}" = app ]; then
+  echo app > /etc/portable-codespaces-github
+else
+  echo token > /etc/portable-codespaces-github
+fi
+chmod 0644 /etc/portable-codespaces-github
+
+# gh reads its token once, at start, so a GITHUB_TOKEN from the environment
+# goes stale after 8 hours. The shim fetches a fresh one per run (app mode
+# only) and execs the real gh, which the github-cli feature puts in
+# /usr/bin. Linked at /usr/local/bin/gh, ahead of it on PATH, but never over
+# a real gh installed there.
+install -m 0755 "$dir/gh-codespace" /usr/local/bin/gh-codespace
+if [ -L /usr/local/bin/gh ] || [ ! -e /usr/local/bin/gh ]; then
+  rm -f /usr/local/bin/gh
+  if command -v gh >/dev/null 2>&1; then
+    ln -s gh-codespace /usr/local/bin/gh
+  fi
+else
+  echo "container-setup: a real gh is at /usr/local/bin/gh, so it reads GITHUB_TOKEN as each shell sets it" >&2
+fi
+
 # --- git ------------------------------------------------------------------------
 if ! command -v git >/dev/null 2>&1; then
   echo "container-setup: no git in this image; skipped the credential helper and identity" >&2
@@ -77,6 +118,10 @@ fi
 install -m 0755 "$dir/git-credential-codespace" /usr/local/bin/git-credential-codespace
 # Only for github.com: the token must never be offered to another host.
 git config --system --replace-all credential.https://github.com.helper codespace
+# So git names the repository (path=owner/name), and the broker can answer
+# with that repository's token (docs/GITHUB-APP.md §4.4). Harmless without
+# the app.
+git config --system credential.https://github.com.useHttpPath true
 
 # main, as GitHub names new repos: git 2.x still starts `git init` on master
 # (main only from Git 3.0). System level, so a user's own config still wins.
