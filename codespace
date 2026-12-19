@@ -1369,7 +1369,7 @@ cmd_rm() {
 # of the tunnel (`codespace tunnel`); the source repo is in `status <name>`.
 cmd_list() {
   [ $# -eq 0 ] || usage
-  local d name port st idle w
+  local d name port st idle w why stale=0
   w=$(name_width)
   printf '%-*s %-6s %-8s %-6s %s\n' "$w" NAME PORT STATE IDLE URL
   for d in "$STATE"/*/; do
@@ -1377,8 +1377,23 @@ cmd_list() {
     name=$(basename "$d")
     port=$(sget "$name" port)
     read -r st idle <<< "$(list_status "$name")"
-    printf '%-*s %-6s %-8s %-6s %s\n' "$w" "$name" "$port" "$st" "$idle" "http://localhost:$port/"
+    why=$(needs_rebuild "$name")
+    [ -z "$why" ] || stale=$((stale + 1))
+    printf '%-*s %-6s %-8s %-6s %s%s\n' "$w" "$name" "$port" "$st" "$idle" "http://localhost:$port/" \
+      "${why:+  (needs rebuild: $why)}"
   done
+  [ "$stale" = 0 ] || note "$stale codespace(s) made with an older layout: codespace rebuild <name> (the checkout is kept)"
+}
+
+# Why a codespace's container needs `rebuild` to get what newer code mounts
+# into it, or nothing. Mounts are fixed when a container is made. Once no
+# codespace on any host shows this, the code kept for old containers can go
+# (HANDOFF, "Compatibility code").
+needs_rebuild() {
+  local cid
+  cid=$(container_of "$1")
+  [ -n "$cid" ] || return 0
+  has_github_mount "$cid" || echo "made before /mnt"
 }
 
 # A login shell in the workspace, inside the container.

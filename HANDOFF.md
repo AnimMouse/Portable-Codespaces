@@ -105,6 +105,26 @@ before".
 - **A codespace made before the signing service**: `up` and `ssh-auth`
   should name it for `rebuild`; not exercised (no old container here).
 
+## Compatibility code, to remove later
+
+Kept for codespaces made before a layout change, and for servers not yet
+updated. `codespace list` marks a codespace that still needs a rebuild.
+Remove all of it in one commit once **no codespace on any server shows
+"needs rebuild"**, and each server has run `ssh-auth` and one command on
+the new version (the user's call):
+
+- `/mnt` (2026-12-20): the editor's `/opt/code-server` fallback in
+  `start_editor` and `report_old_editors`; the "made before /mnt/github"
+  messages (`up`, `ssh-auth`, `write_entitlement`, `lib/git-sign-codespace`);
+  `OLD_SIGNING_DIR`; `needs_rebuild` itself, or keep it for the next change.
+- Signing on the host (2026-12-16): `ssh_dir`, `stop_agent`,
+  `stop_old_relays` and their calls in `ssh-auth`, `rm` and `uninstall`;
+  `ssh-auth` accepting a name or `--all`.
+- The secrets folder (2026-12-16): `migrate_secrets` and its call.
+- On disk, by hand: the empty `data/signing/` and `data/state/<name>/ssh/`.
+
+`restore_mount_sources` stays: it guards any future layout change.
+
 ## Open questions and issues
 
 - **`backup` design, waiting on the user:**
