@@ -95,14 +95,14 @@ git config --system --add url.https://github.com/.insteadOf ssh://git@github.com
 
 # Commit signing through the host's signing service (lib/git-sign-service.py),
 # which git reaches through git-sign-codespace. Only the .pub is here, in the
-# read-only /opt/codespace-signing; neither the key nor an agent ever is. The
+# read-only /mnt/github; neither the key nor an agent ever is. The
 # client says what to do when the host cannot sign, rather than git's own
 # cryptic error.
 install -m 0755 "$dir/git-sign-codespace" /usr/local/bin/git-sign-codespace
 printf '%s\n' "${CODESPACE_NAME:-}" > /etc/portable-codespaces-name
 if [ "${SIGNING:-0}" = 1 ]; then
   git config --system gpg.format ssh
-  git config --system user.signingkey /opt/codespace-signing/signing.pub
+  git config --system user.signingkey /mnt/github/signing.pub
   git config --system gpg.ssh.program /usr/local/bin/git-sign-codespace
   git config --system commit.gpgsign true
   git config --system tag.gpgsign true

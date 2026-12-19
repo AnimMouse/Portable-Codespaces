@@ -44,6 +44,9 @@ before".
 - A credential helper answers for github.com only.
 - Private clones run on the host with the token, never written into the
   checkout.
+- Container plumbing under `/mnt` (2026-12-20, the NixOS sibling's rule):
+  `/mnt/code-server`, `/mnt/dotfiles`, and `/mnt/github`, the one read-only
+  folder for the host's services (signing now, tokens next).
 - Commit signing on the host (2026-12-16, from the NixOS sibling):
   `lib/git-sign-service.py` under socat signs for every codespace and
   returns only the signature; no codespace holds an agent any more.
@@ -73,7 +76,7 @@ before".
 | DigitalOcean x86_64 VM (2026-12-04) | Phase 1 end to end; caps measured under load; reboot |
 | Oracle arm64 VM (2026-12-13) | Phase 1 again with the arm64 tools; combined CPU cap across two codespaces |
 | The user's DigitalOcean droplet (2026-12-15) | Phase 2: real PAT, private clone, `git push`, dotfiles, `ssh -A` signing |
-| This dev container (`UNSAFE_NO_CAPS=1`, no systemd) | everything except the caps: `--config`, refs, apt mirror, failed `up`, `down --all`, `list`, `COMMIT_SIGNING`, the signing service (both modes, commit and tag verified, 503 with no agent, service restart, auto turning on, the read-only mount, the container identified in the log), the secrets folder and migration, `uninstall` next to a production stand-in |
+| This dev container (`UNSAFE_NO_CAPS=1`, no systemd) | everything except the caps: `--config`, refs, apt mirror, failed `up`, `down --all`, `list`, `COMMIT_SIGNING`, the signing service (both modes, commit and tag verified, 503 with no agent, service restart, auto turning on, the read-only mount, the container identified in the log), the move to `/mnt` (editor, dotfiles and signing through `/mnt`, nothing left under `/opt`), the secrets folder and migration, `uninstall` next to a production stand-in |
 | Throwaway containers and clones | `install-docker` (fresh `ubuntu:26.04`), the Docker offer in `uninstall`, `update` (a clone with its own origin, a real manifest bump) |
 
 ## Not yet verified
@@ -150,6 +153,8 @@ siblings' own sessions: drop the dotfiles setting, and add
   config.
 - In existing codespaces, `rm ~/.config/git/local` (or `rebuild`), then
   `codespace sync <name>` for the default branch and signing settings.
-- Every existing codespace needs `codespace rebuild <name>` once to sign
-  (the checkout is kept); `ssh-auth` stops the old relays.
+- Every existing codespace needs `codespace rebuild <name>` once to sign,
+  including those rebuilt for signing before 2026-12-20, which used
+  `/opt/codespace-signing` (the checkout is kept); `ssh-auth` stops the old
+  relays.
 - After a reboot or a new `ssh -A` session: `codespace ssh-auth` (no name).

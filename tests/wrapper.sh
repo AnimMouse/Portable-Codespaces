@@ -14,7 +14,7 @@ W="$HERE/../lib/docker-wrapper"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
-mkdir -p "$T/data/workspaces/demo" "$T/data/signing" "$T/editor"
+mkdir -p "$T/data/workspaces/demo" "$T/data/github" "$T/editor"
 cat > "$T/docker" <<'EOF'
 #!/bin/sh
 if [ "$1 $2" = "image inspect" ]; then echo "${STUB_ARCH:-amd64}"; exit 0; fi
@@ -29,7 +29,7 @@ export CODESPACE_DOCKER="$T/docker" CODESPACE_NAME=demo CODESPACE_PORT=9001 \
   CODESPACE_EDITOR_PORT=13370 CODESPACE_CGROUP_PARENT=portablecodespaces.slice \
   CODESPACE_OOM_SCORE_ADJ=500 CODESPACE_PIDS_MAX=4096 CODESPACE_NETWORK=portable-codespaces \
   CODESPACE_RESTART=no CODESPACE_EDITOR_DIR="$T/editor" CODESPACE_DATA="$T/data" \
-  CODESPACE_SIGNING_DIR="$T/data/signing" \
+  CODESPACE_GITHUB_DIR="$T/data/github" \
   CODESPACE_ARCH=amd64 CODESPACE_ALLOW_HOST_ACCESS=0
 
 # The shape of the devcontainer CLI's main run (0.90.0).
@@ -49,7 +49,7 @@ allowed() {
   for want in "[--cgroup-parent] [portablecodespaces.slice]" "[--oom-score-adj] [500]" \
               "[--pids-limit] [4096]" "[--network] [portable-codespaces]" "[--restart] [no]" \
               "[--label] [portable-codespaces=demo]" "[--publish] [127.0.0.1:9001:13370]" \
-              "target=/opt/code-server,readonly]" "target=/opt/codespace-signing,readonly]"; do
+              "target=/mnt/code-server,readonly]" "target=/mnt/github,readonly]"; do
     [[ "$out" == *"$want"* ]] || fail "$d: missing $want in: $out"
   done
   pass=$((pass + 1))
@@ -114,10 +114,10 @@ refused "docker compose up" compose up
 if out=$(env -u CODESPACE_NAME "$W" "${BASE[@]}" img 2>&1); then fail "run without env: let through"; fi
 [[ "$out" == *"outside \`codespace up\`"* ]] || fail "run without env: $out"
 pass=$((pass + 1))
-# Without the signing directory, the container would come up with no way to
+# Without the services' folder, the container would come up with no way to
 # sign and no mount to add later.
-if out=$(env -u CODESPACE_SIGNING_DIR "$W" "${BASE[@]}" img 2>&1); then fail "run without signing dir: let through"; fi
-[[ "$out" == *"CODESPACE_SIGNING_DIR is not set"* ]] || fail "run without signing dir: $out"
+if out=$(env -u CODESPACE_GITHUB_DIR "$W" "${BASE[@]}" img 2>&1); then fail "run without the services folder: let through"; fi
+[[ "$out" == *"CODESPACE_GITHUB_DIR is not set"* ]] || fail "run without the services folder: $out"
 pass=$((pass + 1))
 
 # A refusal is also recorded for `codespace up` to repeat.

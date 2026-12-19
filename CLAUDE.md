@@ -98,7 +98,7 @@ Carried over from the NixOS sibling §8:
   into place by rename from a staging directory, then locked with `sudo find
   ! -type l -exec chattr +i`. Do not use `chattr -R`, because it fails on
   symlinks.
-- It is mounted into every container at `/opt/code-server`. The devcontainer
+- It is mounted into every container at `/mnt/code-server`. The devcontainer
   CLI's `--mount` cannot be read-only, but the docker wrapper adds the mount
   itself with `readonly` (Phase 1). The immutable bit stays as the second
   lock: it holds even against a container that can remount.
@@ -160,14 +160,17 @@ Carried over from the NixOS sibling §8:
   request). An ssh-agent cannot tell signing a commit from logging in to
   GitHub, so a codespace that could reach one could push anywhere the key
   can. `lib/git-sign-service.py` signs instead: one handler per connection
-  on `data/signing/sign.sock`, under `socat UNIX-LISTEN:…,fork
+  on `data/github/sign.sock`, under `socat UNIX-LISTEN:…,fork
   EXEC:…,nofork` (`nofork` hands it the connection itself, so its peer
   credentials name the calling container, which the log records). It
   always signs in namespace `git` with the key `ssh-auth` chose, whatever
   the client asks, and returns only the signature, which cannot be used to
-  log in. `data/signing/` (the socket and the `.pub`) is mounted
-  **read-only** into every codespace at `/opt/codespace-signing` by the
-  wrapper, a directory so a restarted service is seen; the socket works
+  log in. `data/github/` (the socket and the `.pub`) is mounted
+  **read-only** into every codespace at `/mnt/github` by the wrapper, a
+  directory so a restarted service is seen, and one folder for every
+  host service (the token broker's socket will join it), as in the NixOS
+  sibling, because mounts are fixed at create and a service added later
+  then needs no rebuild (the user, 2026-12-20); the socket works
   because the container user has the host user's uid (§8). `up` and
   `ssh-auth` start the service (setsid, gone at reboot, as nothing of ours
   starts at boot); `uninstall` stops it.
@@ -474,7 +477,8 @@ data/state/<name>/           port, mode, last-used, generated devcontainer.json,
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)
 data/volumes/<name>          the named volumes a codespace's devcontainer.json made (unlabelled)
-data/signing/                sign.sock and signing.pub, mounted read-only in every codespace
+data/github/                 sign.sock and signing.pub (the broker's token.sock to come),
+                             mounted read-only at /mnt/github in every codespace
 data/ssh-agent/              never mounted: the SSH_KEY agent, source.sock, signing.pub, sign.log
 data/docker/                 isolated mode only: dind's data-root
 ```
@@ -508,10 +512,11 @@ details.
 | The devcontainer CLI mounts the nearest **git root**, not the workspace folder (`--mount-workspace-git-root` defaults to true) | A workspace without its own `.git` (`new`) would mount the whole install, a git checkout, secrets included. Pass `--mount-workspace-git-root false`; the wrapper refuses that mount anyway (found 2026-12-04) |
 | `git -C <dir>` in a folder without its own `.git` answers for the nearest repo above it, here the install | Check for `<dir>/.git` first: a `new` codespace otherwise took the install's origin, and its repo-scoped secrets (found 2026-12-14) |
 | **With BuildKit, a build's base image never enters Docker's image list**; it lives only in the build cache. With the legacy builder (Ubuntu's `docker.io` without buildx) it does | The only images a BuildKit host gets from us are `vsc-*`. `pulled-images` matters on legacy-builder hosts. The build cache is shared and left alone (found 2026-12-15) |
+| **Images and features install into `/opt`; the docker-in-docker feature mounts a tmpfs over `/tmp`, hiding anything mounted beneath it** (NixOS sibling) | Plumbing goes under `/mnt`, which no image or feature claims: `/mnt/code-server`, `/mnt/dotfiles`, `/mnt/github`. User-facing paths stay where Codespaces puts them (`/workspaces/refs`). Moved from `/opt` 2026-12-20; `up` still starts the editor from `/opt/code-server` in a container made before, and `update` reads either path |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
 | The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts and write the checkout. Its `updateUID.Dockerfile` **skips it when the uid is taken in the image, root's 0 included**, so as root on the host the editor (uid 1000) could not write anything the host made. Root is refused; any other mismatch is warned about after `up` (`check_uid`) (found 2026-12-14, on the user's DigitalOcean droplet) |
-| git refuses a repo owned by another uid ("dubious ownership"), which broke the CLI's clone of the dotfiles snapshot | `safe.directory` for `/opt/codespace-dotfiles` through `--remote-env GIT_CONFIG_*`, which does not outlive `up` |
+| git refuses a repo owned by another uid ("dubious ownership"), which broke the CLI's clone of the dotfiles snapshot | `safe.directory` for `/mnt/dotfiles` through `--remote-env GIT_CONFIG_*`, which does not outlive `up` |
 | A `DOTFILES_INSTALL_COMMAND` typo (`install.sh.`, as in the Sprites sibling) | Warn that it is not in the repo and leave it out, so the CLI tries the usual install scripts |
 | Secrets in command lines show up in `ps` | Values travel only in files (0600), never in argv or URLs |
 

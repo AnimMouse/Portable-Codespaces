@@ -8,8 +8,10 @@
 #   added    --label portable-codespaces=<name>, --cgroup-parent <our slice>,
 #            --oom-score-adj, --pids-limit, --network <our network>,
 #            --restart, the editor port on 127.0.0.1 only, code-server
-#            mounted read-only at /opt/code-server, and the commit signing
-#            service's directory read-only at /opt/codespace-signing
+#            mounted read-only at /mnt/code-server, and the folder of the
+#            host's services (commit signing) read-only at /mnt/github.
+#            Plumbing goes under /mnt, which no image or feature claims
+#            (the NixOS sibling's rule)
 #   refused  anything that would give the container the host: --privileged,
 #            dangerous capabilities, devices, unconfined security profiles,
 #            host namespaces, bind mounts from outside this install (the
@@ -228,7 +230,7 @@ wrap_run() {
   fi
   for v in CODESPACE_NAME CODESPACE_PORT CODESPACE_EDITOR_PORT \
            CODESPACE_OOM_SCORE_ADJ CODESPACE_PIDS_MAX CODESPACE_NETWORK CODESPACE_RESTART \
-           CODESPACE_EDITOR_DIR CODESPACE_SIGNING_DIR CODESPACE_DATA CODESPACE_ARCH; do
+           CODESPACE_EDITOR_DIR CODESPACE_GITHUB_DIR CODESPACE_DATA CODESPACE_ARCH; do
     [ -n "${!v:-}" ] || refuse "docker run outside \`codespace up\` ($v is not set)"
   done
   parse_run "$@"
@@ -245,8 +247,8 @@ wrap_run() {
     --network "$CODESPACE_NETWORK" \
     --restart "$CODESPACE_RESTART" \
     --publish "127.0.0.1:$CODESPACE_PORT:$CODESPACE_EDITOR_PORT" \
-    --mount "type=bind,source=$CODESPACE_EDITOR_DIR,target=/opt/code-server,readonly" \
-    --mount "type=bind,source=$CODESPACE_SIGNING_DIR,target=/opt/codespace-signing,readonly" \
+    --mount "type=bind,source=$CODESPACE_EDITOR_DIR,target=/mnt/code-server,readonly" \
+    --mount "type=bind,source=$CODESPACE_GITHUB_DIR,target=/mnt/github,readonly" \
     "$@"
 }
 

@@ -5,8 +5,8 @@
 #
 # git signs by running `<program> -Y sign -n git -f <public key> <buffer>`
 # and reading the signature from <buffer>.sig. This sends the buffer to the
-# host's signing service (lib/git-sign-service) at
-# /opt/codespace-signing/sign.sock and writes back what it returns, so
+# host's signing service (lib/git-sign-service.py) at
+# /mnt/github/sign.sock and writes back what it returns, so
 # neither the private key nor the agent holding it, which could also log in
 # to GitHub, is ever reachable from here. The host always signs in namespace
 # "git" with the key `codespace ssh-auth` chose; -n and -f here are ignored.
@@ -17,15 +17,15 @@
 #
 # Plain sh plus curl, because it runs in whatever image the codespace uses.
 
-sock=/opt/codespace-signing/sign.sock
+sock=/mnt/github/sign.sock
 name=$(cat /etc/portable-codespaces-name 2>/dev/null || echo "<name>")
 
 if [ "${1:-}" = -Y ] && [ "${2:-}" = sign ]; then
   # The buffer is the last argument.
   for buf in "$@"; do :; done
-  if [ ! -d /opt/codespace-signing ]; then
+  if [ ! -d /mnt/github ]; then
     # Mounts are fixed when a container is made.
-    echo "git-sign-codespace: $name was made before the signing service: on the server, run ./codespace rebuild $name (the checkout is kept), or commit with --no-gpg-sign" >&2
+    echo "git-sign-codespace: $name was made before /mnt/github: on the server, run ./codespace rebuild $name (the checkout is kept), or commit with --no-gpg-sign" >&2
     exit 1
   fi
   if [ ! -S "$sock" ]; then
