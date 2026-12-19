@@ -279,6 +279,43 @@ config, secrets and `data/` are never touched. Running codespaces keep the
 code-server they were created with; `update` names them, and `./codespace
 rebuild <name>` moves one to the new version.
 
+### Keeping the server up to date
+
+On a server of your own (a disposable VPS, the Pi). On a production server,
+the host's updates and reboots belong to whoever runs production, not to
+Portable-Codespaces.
+
+```bash
+sudo apt update && sudo apt full-upgrade
+[ -f /var/run/reboot-required ] && cat /var/run/reboot-required.pkgs && sudo reboot
+```
+
+- `full-upgrade`, not `upgrade`: a new kernel arrives as a new package,
+  which plain `upgrade` holds back.
+- A new kernel or libc only takes effect after a reboot. Most other fixes
+  apply at once, as `needrestart` restarts the services still running old
+  libraries.
+- After a reboot nothing of ours starts by itself: `./codespace up <name>`,
+  then `./codespace ssh-auth` from an `ssh -A` session.
+- Ubuntu's cloud images install security updates daily already
+  (`unattended-upgrades`; `/etc/apt/apt.conf.d/20auto-upgrades` shows both
+  settings as `"1"`), but never reboot. Look at `/var/run/reboot-required`
+  now and then on a server that lives more than a few days.
+- An upgrade of `docker.io` restarts Docker, which stops the running
+  codespaces: `up` them again. `apt policy docker.io` shows which pocket it
+  comes from; packages in `universe` may only get security fixes with
+  Ubuntu Pro (free for up to 5 personal machines).
+
+On a fresh disposable VPS: `full-upgrade` and reboot once, before `setup`.
+
+apt does not reach inside codespaces or this folder:
+
+| What | Brought up to date by |
+|---|---|
+| A codespace's image (its base image and features) | `./codespace rebuild <name>`: built again from `devcontainer.json`, the checkout kept |
+| Node, the devcontainer CLI, code-server | `./codespace update` (pinned in `manifest`) |
+| Packages installed by hand in a codespace | `sudo apt upgrade` inside it; lost at `rebuild`, so they belong in `devcontainer.json` |
+
 ### Removing it
 
 ```bash
