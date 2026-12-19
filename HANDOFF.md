@@ -11,12 +11,13 @@ was verified, and what is open.
 | 1 — Foundation (host mode, caps, wrapper, lifecycle) | **Done.** Verified on real x86_64 and arm64 VMs. Pi and a production VPS still to run |
 | 2 — Identity (secrets, token, dotfiles, ssh-auth, sync) | **Done.** Verified by the user on their DigitalOcean droplet |
 | 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; `backup`/`restore` and `gc` still to do |
-| GitHub App (from the NixOS sibling) | Designed in `docs/GITHUB-APP.md` (2026-12-20). Phase 1, **commit signing on the host, built**; phase 2, app, `github-login` and the broker, **next** (needs the app registered); phases 3 and 4, codespaces switch, then parity |
+| GitHub App (from the NixOS sibling) | `docs/GITHUB-APP.md`. Phase 1, signing on the host, **built**; phase 2, `github-login` and the broker, **built 2026-12-20**, run against a mock, real host next; phase 3, codespaces use the tokens, **next**; phase 4, parity |
 | Isolated mode | Deferred until there is a use case (CLAUDE.md §9) |
 
 Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace
-$(ls lib/* | grep -v '\.py$') tests/*.sh`, `python3 -m py_compile lib/*.py`,
-`tests/wrapper.sh` (51 cases), `tests/secrets.sh` (20),
+$(ls lib/* | grep -v '\.py$') tests/*.sh`, `PYTHONPYCACHEPREFIX=$(mktemp -d)
+python3 -m py_compile lib/*.py tests/*.py`, `tests/broker.sh` (24 cases), `tests/wrapper.sh` (51 cases),
+`tests/secrets.sh` (20),
 `tests/apt.sh` (8). None needs Docker.
 
 ## What exists
@@ -24,7 +25,7 @@ $(ls lib/* | grep -v '\.py$') tests/*.sh`, `python3 -m py_compile lib/*.py`,
 **Commands:** `setup`, `install-docker`, `up` (repo, name, `--name`,
 `--config`), `new`, `rebuild`, `down` (`--all`), `rm` (`--repo`), `list`/`ls`,
 `shell` (`-- cmd`), `logs`, `status`, `tunnel`, `sync`, `ssh-auth`,
-`update`, `uninstall` (`--yes`). Stubbed: `gc`, `backup`,
+`github-login` (`--status`, `--logout`), `update`, `uninstall` (`--yes`). Stubbed: `gc`, `backup`,
 `restore`.
 
 **Production safety (CLAUDE.md §5):** one slice for all codespaces with CPU,
@@ -93,6 +94,9 @@ before".
 - **`COMMIT_SIGNING`, the signing service and the secrets migration on the
   user's server**, with a real forwarded agent from Windows and "Verified"
   on GitHub. They arrive with the next `codespace update` there.
+- **The GitHub App on a real host** (phase 2): `github-login` with the
+  registered app, then from a codespace a scoped token that reaches its own
+  repository and is refused by another (docs/GITHUB-APP.md §6).
 - **A codespace made before the signing service**: `up` and `ssh-auth`
   should name it for `rebuild`; not exercised (no old container here).
 

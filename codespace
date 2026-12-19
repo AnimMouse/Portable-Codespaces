@@ -19,6 +19,8 @@
 #   codespace logs <name>                editor log, when the page won't load
 #   codespace status [name]              caps, disk, editor health
 #   codespace sync <name>                re-push secrets and config
+#   codespace github-login [--status|--logout]
+#                                        scoped GitHub tokens from your GitHub App
 #   codespace ssh-auth                   commit signing in every codespace: your
 #                                        forwarded agent (ssh -A), or SSH_KEY
 #   codespace tunnel [name]              the ssh -L line for your PC
@@ -1199,9 +1201,10 @@ bring_up() {
   verify_container "$name" "$(jq -r '.containerId' <<< "$result")"
   check_uid "$name" "$(jq -r '.containerId' <<< "$result")"
   push_identity "$name" "$(jq -r '.containerId' <<< "$result")"
+  write_entitlement "$name" "$(jq -r '.containerId' <<< "$result")"
   record_volumes "$name" "$(jq -r '.containerId' <<< "$result")"
   local cid; cid=$(jq -r '.containerId' <<< "$result")
-  if [ "$(sget "$name" signing)" = 1 ] && ! has_signing_mount "$cid"; then
+  if [ "$(sget "$name" signing)" = 1 ] && ! has_github_mount "$cid"; then
     warn "$name was made before /mnt/github, so its commits cannot be signed until codespace rebuild $name (the checkout is kept)"
   elif [ "$(sget "$name" signing)" = 1 ] && ! signing_ready; then
     warn "commits in $name are signed, but no agent holds the key (a reboot, or the ssh -A session closed): codespace ssh-auth from an ssh -A session before committing"
@@ -1320,6 +1323,7 @@ cmd_rm() {
   require_codespace "$name"
   local cid; cid=$(container_of "$name")
   if [ -n "$cid" ]; then
+    drop_entitlement "$(docker inspect -f '{{.Id}}' "$cid")"
     docker rm -f "$cid" >/dev/null
     note "removed $name's container"
   fi
@@ -1456,8 +1460,9 @@ cmd_tunnel() {
 }
 
 cmd_setup() {
-  # socat and python3 run the commit signing service.
+  # socat and python3 run the commit signing service and the token broker.
   need_cmds curl tar xz sha256sum ss jq git sudo systemctl lsattr socat python3
+  need_full_python
   local arch; arch=$(host_arch)
   note "architecture: $arch"
   require_docker
@@ -1549,47 +1554,67 @@ stop_old_relays() {
   [ ${#stopped[@]} -eq 0 ] || note "stopped the old agent relays into ${stopped[*]}: codespaces no longer get an agent"
 }
 
-# Is the signing service listening? Its pid, checked against what it runs,
-# never a process listing (pgrep -f matches itself, CLAUDE.md §8).
-sign_service_alive() {
-  local pid
-  pid=$(cat "$SHARED_AGENT/service.pid" 2>/dev/null) || return 1
-  [ -n "$pid" ] && [ -S "$GITHUB_DIR/sign.sock" ] \
-    && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$GITHUB_DIR/sign.sock"
+# The host's services (the signing service, the token broker): each a socat
+# listening on a socket in data/github/, running one Python handler per
+# connection. nofork: the handler gets the connection itself as stdin and
+# stdout, so its peer credentials name the codespace, not a socat in between.
+# setsid, so it outlives this command but not a reboot (nothing of ours
+# starts at boot, CLAUDE.md §3); `up` starts them again.
+
+# Is it listening? Its pid, checked against what it runs, never a process
+# listing (pgrep -f matches itself, CLAUDE.md §8).
+service_alive() {
+  local pidfile=$1 sock=$2 pid
+  pid=$(cat "$pidfile" 2>/dev/null) || return 1
+  [ -n "$pid" ] && [ -S "$sock" ] \
+    && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$sock"
 }
 
-# Starts the service unless it runs already. Like the old relays: setsid,
-# so it outlives this command but not a reboot (nothing of ours starts at
-# boot, CLAUDE.md §3); `up` and `ssh-auth` start it again.
-start_sign_service() {
-  sign_service_alive && return 0
+stop_service() {
+  local pidfile=$1 sock=$2
+  if [ -f "$pidfile" ]; then
+    kill "$(cat "$pidfile")" 2>/dev/null || true
+  fi
+  rm -f "$pidfile" "$sock"
+}
+
+# Ubuntu's python3-minimal (all some images have) lacks http and
+# urllib.request, which the broker needs; the python3 package has them.
+need_full_python() {
+  python3 -c 'import urllib.request, http.client, fcntl, json' 2>/dev/null \
+    || die "python3 here is the minimal one, without its http modules: sudo apt-get install python3"
+}
+
+# start_service <what> <pidfile> <sock> <log> <handler> [VAR=value...]
+start_service() {
+  local what=$1 pidfile=$2 sock=$3 logf=$4 handler=$5; shift 5
   need_cmds socat python3
+  need_full_python
   # socat reads , : and spaces in an address as syntax.
   [[ "$ROOT" =~ ^[A-Za-z0-9_./+@-]+$ ]] \
-    || die "the signing service cannot run from $ROOT: move the install to a path of letters, digits and _ . / + @ - only"
-  mkdir -p "$SHARED_AGENT" "$GITHUB_DIR"; chmod 700 "$SHARED_AGENT" "$GITHUB_DIR"
-  # A service from before the move to /mnt/github: stop_sign_service below
-  # kills it by its pid; its folder only served codespaces that need a
-  # rebuild anyway.
-  rm -rf "${OLD_SIGNING_DIR:?}"
-  stop_sign_service
-  # nofork: the handler gets the connection itself as stdin and stdout, so
-  # its peer credentials name the codespace, not a socat in between.
-  CODESPACE_SIGN_STATE=$SHARED_AGENT setsid socat \
-    "UNIX-LISTEN:$GITHUB_DIR/sign.sock,fork,mode=600,unlink-early" \
-    "EXEC:python3 -I $LIB/git-sign-service.py,nofork" \
-    </dev/null >/dev/null 2>>"$SHARED_AGENT/sign.log" &
-  echo $! > "$SHARED_AGENT/service.pid"
+    || die "the $what cannot run from $ROOT: move the install to a path of letters, digits and _ . / + @ - only"
+  mkdir -p "$GITHUB_DIR" "$(dirname "$pidfile")"; chmod 700 "$GITHUB_DIR"
+  stop_service "$pidfile" "$sock"
+  env "$@" setsid socat \
+    "UNIX-LISTEN:$sock,fork,mode=600,unlink-early" \
+    "EXEC:python3 -I $LIB/$handler,nofork" \
+    </dev/null >/dev/null 2>>"$logf" &
+  echo $! > "$pidfile"
   local _
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$GITHUB_DIR/sign.sock" ] && break; sleep 0.2; done
-  sign_service_alive || die "the signing service did not start (see $SHARED_AGENT/sign.log)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 0.2; done
+  service_alive "$pidfile" "$sock" || die "the $what did not start (see $logf)"
 }
 
-stop_sign_service() {
-  if [ -f "$SHARED_AGENT/service.pid" ]; then
-    kill "$(cat "$SHARED_AGENT/service.pid")" 2>/dev/null || true
-  fi
-  rm -f "$SHARED_AGENT/service.pid" "$GITHUB_DIR/sign.sock"
+sign_service_alive() { service_alive "$SHARED_AGENT/service.pid" "$GITHUB_DIR/sign.sock"; }
+stop_sign_service() { stop_service "$SHARED_AGENT/service.pid" "$GITHUB_DIR/sign.sock"; }
+start_sign_service() {
+  sign_service_alive && return 0
+  mkdir -p "$SHARED_AGENT"; chmod 700 "$SHARED_AGENT"
+  # A service from before the move to /mnt/github: start_service kills it by
+  # its pid; its folder only served codespaces that need a rebuild anyway.
+  rm -rf "${OLD_SIGNING_DIR:?}"
+  start_service "signing service" "$SHARED_AGENT/service.pid" "$GITHUB_DIR/sign.sock" \
+    "$SHARED_AGENT/sign.log" git-sign-service.py "CODESPACE_SIGN_STATE=$SHARED_AGENT"
 }
 
 # Can the service sign right now: an agent that holds the chosen key?
@@ -1599,8 +1624,8 @@ signing_ready() {
     | grep -qF "$(cut -d' ' -f2 "$SHARED_AGENT/signing.pub")"
 }
 
-# Was the container made with the signing mount? Mounts are fixed at create.
-has_signing_mount() {
+# Was the container made with /mnt/github? Mounts are fixed at create.
+has_github_mount() {
   docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$1" | grep -qw /mnt/github
 }
 
@@ -1688,7 +1713,7 @@ cmd_ssh_auth() {
     n=$(basename "$d")
     [ "$(container_status "$n")" = running ] || continue
     cid=$(container_of "$n")
-    if ! has_signing_mount "$cid"; then old+=("$n"); continue; fi
+    if ! has_github_mount "$cid"; then old+=("$n"); continue; fi
     if [ "$COMMIT_SIGNING" = auto ] && [ "$(sget "$n" signing)" != 1 ]; then
       stage_identity "$n"
       push_identity "$n" "$cid"
@@ -1698,6 +1723,249 @@ cmd_ssh_auth() {
   done
   [ ${#old[@]} -eq 0 ] \
     || warn "made before /mnt/github, so they cannot sign until rebuilt (the checkout is kept): ${old[*]}. codespace rebuild <name>"
+}
+
+# --- GitHub App (docs/GITHUB-APP.md) --------------------------------------------
+# Opt-in per host (the user, 2026-12-20): a host where `github-login` has run
+# mints each codespace a token scoped to its own repository, through the
+# token broker (lib/github-token-service.py) on data/github/token.sock, which
+# codespaces see read-only at /mnt/github/token.sock. A host that never logs
+# in keeps working on PATs exactly as before.
+#
+#   .portable-codespaces/github-app/   client_id, client_secret (you put them
+#                                      there, §4.1), refresh_token (written by
+#                                      github-login, rotated by the broker)
+#   data/broker/                       0700, never mounted: cached tokens,
+#                                      entitlements/<container-id>.json, the
+#                                      refresh lock, the log
+GITHUB_APP_DIR="$CONF_DIR/github-app"
+BROKER="$DATA/broker"
+# What a codespace's own repository gets by default: what a real codespace's
+# token was probed to carry (the NixOS sibling, 2026-10-29). Write on code,
+# PRs, issues and workflow files, read on the rest Codespaces can grant.
+SOURCE_PERMISSIONS='{"contents":"write","metadata":"read","pull_requests":"write","issues":"write","workflows":"write","actions":"read","checks":"read","deployments":"read","discussions":"read","pages":"read","statuses":"read"}'
+
+# github.com and its API; tests may point both at a loopback mock, never
+# anywhere else (the broker checks the same).
+GH_WEB=https://github.com GH_API=https://api.github.com
+if [ -n "${CODESPACE_TEST_GITHUB:-}" ]; then
+  [[ "$CODESPACE_TEST_GITHUB" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] \
+    || die "CODESPACE_TEST_GITHUB must be http://127.0.0.1:<port>"
+  GH_WEB=$CODESPACE_TEST_GITHUB GH_API=$CODESPACE_TEST_GITHUB
+fi
+
+github_logged_in() { [ -s "$GITHUB_APP_DIR/refresh_token" ]; }
+
+broker_alive() { service_alive "$BROKER/broker.pid" "$GITHUB_DIR/token.sock"; }
+stop_broker() { stop_service "$BROKER/broker.pid" "$GITHUB_DIR/token.sock"; }
+start_broker() {
+  broker_alive && return 0
+  mkdir -p "$BROKER/entitlements"; chmod 700 "$BROKER" "$BROKER/entitlements"
+  # Cached tokens die with the broker, as they would in /run: after a reboot
+  # every codespace gets fresh ones. Entitlements stay; `up` rewrites them.
+  rm -f "$BROKER"/*.json
+  start_service "token broker" "$BROKER/broker.pid" "$GITHUB_DIR/token.sock" \
+    "$BROKER/broker.log" github-token-service.py \
+    "CODESPACE_GITHUB_APP_DIR=$GITHUB_APP_DIR" "CODESPACE_BROKER_STATE=$BROKER" \
+    ${CODESPACE_TEST_GITHUB:+"CODESPACE_TEST_GITHUB=$CODESPACE_TEST_GITHUB"}
+}
+
+# A request to the broker, from the host. Prints the body; fails, with the
+# broker's reason on stderr, on anything but 200.
+broker_call() {
+  local method=$1 path=$2 out code
+  out=$(mktemp)
+  code=$(curl -sS --unix-socket "$GITHUB_DIR/token.sock" -X "$method" -o "$out" \
+           -w '%{http_code}' "http://host$path") || code=000
+  if [ "$code" = 200 ]; then cat "$out"; rm -f "$out"; return 0; fi
+  echo "codespace: the token broker answered HTTP $code: $(cat "$out" 2>/dev/null)" >&2
+  rm -f "$out"
+  return 1
+}
+
+# Revokes a gone container's tokens and drops its entitlement. Best effort:
+# a token lapses within 8 hours anyway, and a container must be able to go.
+drop_entitlement() {
+  local cid=$1
+  [ -f "$BROKER/entitlements/$cid.json" ] || [ -f "$BROKER/$cid.json" ] || return 0
+  if github_logged_in && start_broker 2>/dev/null; then
+    broker_call POST "/revoke?container=$cid" >/dev/null 2>&1 || true
+  fi
+  rm -f "$BROKER/entitlements/$cid.json" "$BROKER/$cid.json"
+}
+
+# Entitlements of containers that no longer exist (`rebuild` replaced them,
+# or they were removed by hand), dropped as `rm` would.
+prune_entitlements() {
+  local f cid live
+  live=$(docker ps -aq --no-trunc --filter "label=$LABEL" 2>/dev/null) || return 0
+  for f in "$BROKER"/entitlements/*.json; do
+    [ -f "$f" ] || continue
+    cid=$(basename "$f" .json)
+    grep -qxF "$cid" <<< "$live" || drop_entitlement "$cid"
+  done
+}
+
+# What this codespace's container may ask the broker for: its own
+# repository, with the default permissions (phase 2; extra repositories from
+# customizations.codespaces.repositories come in phase 4). Written by rename.
+write_entitlement() {
+  local name=$1 cid=$2 key tmp
+  github_logged_in || return 0
+  has_github_mount "$cid" || { note "$name was made before /mnt/github, so it cannot ask for GitHub App tokens until codespace rebuild $name"; return 0; }
+  key=$(codespace_repo_key "$name")
+  if [ -z "$key" ]; then
+    note "$name has no GitHub repository, so no GitHub App token"
+    return 0
+  fi
+  start_broker
+  prune_entitlements
+  tmp=$(mktemp "$BROKER/entitlements/.XXXXXX")
+  jq -n --arg n "$name" --arg r "$key" --argjson d "$SOURCE_PERMISSIONS" \
+    '{codespace: $n, source: $r, repositories: {($r): $d}}' > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$BROKER/entitlements/$cid.json"
+}
+
+# A GitHub API call with a token from the broker, the token passed to curl
+# on stdin, never in argv (CLAUDE.md §8).
+github_api() {
+  local token=$1 path=$2
+  curl -fsS --config - "$GH_API$path" <<CURL
+header = "Authorization: Bearer $token"
+header = "Accept: application/vnd.github+json"
+header = "X-GitHub-Api-Version: 2022-11-28"
+CURL
+}
+
+# The NixOS sibling's github-app-login, as a subcommand: the device flow,
+# from any SSH session. What it keeps is the refresh token; the access token
+# from the login is used once, to check it, and thrown away.
+#   github-login            log this host in (again)
+#   github-login --status   whether it is, as whom, and the token's expiry
+#   github-login --logout   revoke this host's tokens and forget its login
+cmd_github_login() {
+  case "${1:-}" in
+    "") ;;
+    --status) github_status; return ;;
+    --logout) github_logout; return ;;
+    *) usage ;;
+  esac
+  need_cmds curl jq
+  local f
+  # "Missing" and "unreadable" have different fixes. The usual unreadable
+  # case: files written with sudo, so root's.
+  for f in client_id client_secret; do
+    if [ -e "$GITHUB_APP_DIR/$f" ] && [ ! -r "$GITHUB_APP_DIR/$f" ]; then
+      die "$GITHUB_APP_DIR/$f exists but $(id -un) cannot read it: sudo chown -R $(id -un): $GITHUB_APP_DIR && chmod 600 $GITHUB_APP_DIR/*"
+    fi
+    [ -s "$GITHUB_APP_DIR/$f" ] || die "no $GITHUB_APP_DIR/$f: register the app and put its $f there (docs/GITHUB-APP.md §4.1)"
+  done
+  chmod 700 "$GITHUB_APP_DIR"; chmod 600 "$GITHUB_APP_DIR/client_id" "$GITHUB_APP_DIR/client_secret"
+  local client_id resp device_code user_code uri interval expires tok
+  client_id=$(tr -d ' \r\n' < "$GITHUB_APP_DIR/client_id")
+
+  # A client ID is not a secret.
+  resp=$(curl -fsS -X POST -H 'Accept: application/json' \
+           --data-urlencode "client_id=$client_id" "$GH_WEB/login/device/code") \
+    || die "GitHub refused the device code request: is the client ID right?"
+  device_code=$(jq -r '.device_code // empty' <<< "$resp")
+  # device_flow_disabled is the usual one: "Enable Device Flow" unticked.
+  [ -n "$device_code" ] || die "no device code: $(jq -r '.error_description // .error // .' <<< "$resp")"
+  user_code=$(jq -r '.user_code' <<< "$resp")
+  uri=$(jq -r '.verification_uri' <<< "$resp")
+  interval=$(jq -r '.interval // 5' <<< "$resp")
+  expires=$(jq -r '.expires_in // 900' <<< "$resp")
+  echo
+  echo "  Open  $uri"
+  echo "  Enter $user_code"
+  echo
+  echo "  Waiting for you to approve it (the code expires in $(( expires / 60 )) minutes)..."
+  local deadline=$(( $(date +%s) + expires ))
+  while :; do
+    sleep "$interval"
+    [ "$(date +%s)" -lt "$deadline" ] || die "the code expired before it was approved: run codespace github-login again"
+    tok=$(curl -fsS -X POST -H 'Accept: application/json' \
+            --data-urlencode "client_id=$client_id" \
+            --data-urlencode "device_code=$device_code" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
+            "$GH_WEB/login/oauth/access_token") || continue
+    case "$(jq -r '.error // empty' <<< "$tok")" in
+      "") break ;;
+      authorization_pending) ;;
+      # GitHub asks for a longer wait between polls; ignoring it is an error.
+      slow_down) interval=$(( interval + 5 )) ;;
+      access_denied) die "the authorisation was declined" ;;
+      expired_token) die "the code expired before it was approved: run codespace github-login again" ;;
+      *) die "GitHub said: $(jq -r '.error_description // .error' <<< "$tok")" ;;
+    esac
+  done
+  local access refresh
+  access=$(jq -r '.access_token // empty' <<< "$tok")
+  refresh=$(jq -r '.refresh_token // empty' <<< "$tok")
+  [ -n "$access" ] || die "approved, but GitHub returned no access token"
+  # No refresh token means "Expire user authorization tokens" is off: the
+  # access token then never expires, which is what this design avoids.
+  [ -n "$refresh" ] || die "no refresh token: turn on 'Expire user authorization tokens' in the app's settings, then run this again"
+  # By rename, so the broker never reads half a token.
+  local tmp
+  tmp=$(umask 077; mktemp "$GITHUB_APP_DIR/.refresh_token.XXXXXX")
+  printf '%s\n' "$refresh" > "$tmp"
+  mv "$tmp" "$GITHUB_APP_DIR/refresh_token"
+  # Tokens cached from an earlier login may have been revoked with it, and
+  # the broker cannot tell: drop them, so every next request mints fresh
+  # ones. Entitlements say what each codespace may have, not a token, and stay.
+  rm -f "$BROKER"/*.json
+
+  local login installs days
+  login=$(github_api "$access" /user | jq -r '.login // empty') || true
+  installs=$(github_api "$access" /user/installations | jq -r '.total_count // 0') || installs=0
+  days=$(( $(jq -r '.refresh_token_expires_in // 0' <<< "$tok") / 86400 ))
+  echo
+  note "logged in as ${login:-?}; this host's login lasts ${days} days unused, and every use renews it"
+  if [ "$installs" = 0 ]; then
+    warn "the app is not installed anywhere yet: on GitHub, open the app's settings, Install App, your account, All repositories"
+  fi
+  start_broker
+  # Running codespaces get their entitlement now; the rest at their next up.
+  local d n cid
+  for d in "$STATE"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ "$(container_status "$n")" = running ] || continue
+    cid=$(container_of "$n")
+    write_entitlement "$n" "$(docker inspect -f '{{.Id}}' "$cid")"
+  done
+}
+
+github_status() {
+  if ! github_logged_in; then
+    note "this host is not logged in to the GitHub App: codespaces use PATs (codespace github-login to change that)"
+    return 0
+  fi
+  need_cmds curl jq
+  start_broker
+  local token login expires n=0 f
+  token=$(broker_call GET /token) || die "the broker could not get a token (see above)"
+  login=$(github_api "$token" /user | jq -r '.login // empty') || true
+  expires=$(broker_call GET /whoami | jq -r '.expires // empty') || true
+  for f in "$BROKER"/entitlements/*.json; do [ -f "$f" ] && n=$((n + 1)); done
+  note "logged in to the GitHub App as ${login:-?}; the account token expires ${expires:-?} and is refreshed as needed"
+  note "codespaces with an entitlement: $n"
+}
+
+github_logout() {
+  local f
+  if [ -d "$BROKER/entitlements" ] && github_logged_in && start_broker 2>/dev/null; then
+    for f in "$BROKER"/entitlements/*.json; do
+      [ -f "$f" ] || continue
+      broker_call POST "/revoke?container=$(basename "$f" .json)" >/dev/null 2>&1 || true
+    done
+  fi
+  stop_broker
+  rm -f "$GITHUB_APP_DIR/refresh_token" "$BROKER"/*.json "$BROKER"/entitlements/*.json
+  note "this host is logged out of the GitHub App, and the codespaces' tokens are revoked"
+  note "the app's authorisation on GitHub stays, for your other hosts; revoking it there (Settings, Applications, Authorized GitHub Apps) logs out every host at once"
 }
 
 # Secrets and config changed since `up`: write them into the running
@@ -1879,6 +2147,8 @@ cmd_uninstall() {
   [ ${#agents[@]} -eq 0 ] || echo "  old ssh-auth relays: ${agents[*]}"
   [ ! -f "$SHARED_AGENT/agent.pid" ] || echo "  the shared ssh-auth agent holding SSH_KEY"
   [ ! -f "$SHARED_AGENT/service.pid" ] || echo "  the commit signing service"
+  [ ! -f "$BROKER/broker.pid" ] || echo "  the GitHub App token broker, after revoking every codespace's token"
+  ! github_logged_in || echo "  (this host's GitHub App login stays in .portable-codespaces/github-app/ until you delete the folder)"
   [ "$slice" = 0 ] || echo "  the caps on $SLICE (runtime properties under /run)"
   [ "$immutable" = 0 ] || echo "  the immutable bit on apps/code-server (so the folder can be deleted)"
   if [ "$have_docker" = 0 ]; then
@@ -1900,6 +2170,12 @@ cmd_uninstall() {
 
   for d in "${agents[@]+"${agents[@]}"}"; do stop_agent "$d"; done
   stop_sign_service
+  if [ -d "$BROKER/entitlements" ]; then
+    for d in "$BROKER"/entitlements/*.json; do
+      [ -f "$d" ] && drop_entitlement "$(basename "$d" .json)"
+    done
+  fi
+  stop_broker
   stop_shared_agent
   if [ ${#containers[@]} -gt 0 ]; then
     docker rm -f "${containers[@]}" >/dev/null && note "removed ${#containers[@]} containers"
@@ -2038,7 +2314,7 @@ main() {
   # install stays allowed.
   if [ "$(id -u)" = 0 ]; then
     case "$cmd" in
-      setup|up|new|rebuild|sync|ssh-auth|install-docker|update)
+      setup|up|new|rebuild|sync|ssh-auth|github-login|install-docker|update)
         die "not as root: the codespace's user cannot get uid 0, so the editor could not write your checkout. Use a normal user with sudo, in the docker group (README: \"If you log in as root\")" ;;
     esac
   fi
@@ -2071,6 +2347,7 @@ main() {
     tunnel)  cmd_tunnel "$@" ;;
     sync)    cmd_sync "$@" ;;
     ssh-auth) cmd_ssh_auth "$@" ;;
+    github-login) cmd_github_login "$@" ;;
     install-docker) cmd_install_docker "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
     update)  cmd_update "$@" ;;

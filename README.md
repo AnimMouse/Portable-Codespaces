@@ -204,6 +204,35 @@ cd ~ && rm -rf /root/portable-codespaces
 | `./codespace status [name]` | caps, disk, usage, editor health |
 | `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |
 
+### Scoped GitHub tokens with your own GitHub App (being built)
+
+Instead of a PAT per codespace, a GitHub App you register once can give
+each codespace a token that reaches only its own repository, as in GitHub
+Codespaces. Optional, per server: a server where you never log in keeps
+using PATs. [docs/GITHUB-APP.md](docs/GITHUB-APP.md) has the design.
+
+**So far (phase 2 of 4), the server can log in and hand out the tokens,
+but codespaces do not use them yet:** git and `gh` inside still use the
+secrets' PAT.
+
+1. Register the app on GitHub with the settings in
+   [docs/GITHUB-APP.md §4.1](docs/GITHUB-APP.md#41-the-app-by-hand-in-the-github-web-ui),
+   and install it on your account (All repositories).
+2. On the server, put its client ID and a client secret in
+   `.portable-codespaces/github-app/client_id` and `client_secret`.
+3. Log the server in; it prints a code to enter at github.com/login/device
+   in your browser:
+
+   ```bash
+   ./codespace github-login             # once per server
+   ./codespace github-login --status    # as whom, and until when
+   ./codespace github-login --logout    # revoke this server's tokens, forget its login
+   ```
+
+Each server logs in on its own. Never copy `.portable-codespaces/` from
+one running server to another: each refresh replaces the login token, so
+two servers sharing one lock each other out.
+
 ### Choosing the devcontainer.json
 
 A repo's own `.devcontainer/devcontainer.json` is used when it has one; a

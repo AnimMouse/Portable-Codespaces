@@ -4,3 +4,4 @@
 /data/
 # Config and secrets live inside the install folder.
 /.portable-codespaces/
+__pycache__/

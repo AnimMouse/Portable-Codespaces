@@ -211,7 +211,12 @@ Carried over from the NixOS sibling §8:
   the broker on `/mnt/github/token.sock`, run like the signing service; the
   app between the secrets' tokens and the host's environment in the token
   table, so a token in the secrets keeps a codespace on its PAT; `backup`
-  carries the refresh token. Not built yet.
+  carries the refresh token. **Phase 2 built 2026-12-20**: `codespace
+  github-login [--status|--logout]`, `lib/github-token-service.py` on
+  `data/github/token.sock` (state in `data/broker/`, never mounted),
+  entitlements written by `up` and dropped, with their tokens revoked, by
+  `rm`, by `uninstall` and, for containers that are gone (`rebuild`), at
+  the next `up`. Codespaces do not use the tokens yet (phase 3).
 - **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
   signing, the credential helper and `init.defaultBranch main` are all set at
   system level by `lib/container-setup`, so a user's dotfiles can still
@@ -447,10 +452,14 @@ is not needed.
 
 ```
 codespace                    CLI (bash): setup install-docker up new list shell down rebuild rm
-                             logs status sync ssh-auth tunnel update gc backup restore uninstall
+                             logs status sync ssh-auth github-login tunnel update gc backup
+                             restore uninstall
+docs/GITHUB-APP.md           the GitHub App design (scoped tokens), phase by phase
 lib/                         docker-wrapper, credential helper, in-container setup scripts,
-                             git-sign-service.py (the host's commit signer, Python 3 stdlib)
-tests/                       wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
+                             git-sign-service.py (the host's commit signer) and
+                             github-token-service.py (the token broker), Python 3 stdlib
+tests/                       broker.sh (the token broker against mock-github.py, a strict mock),
+                             wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
                              the token table), apt.sh (mirror detection); none needs Docker
 manifest                     tool → version, url + sha256 for amd64 and arm64
 templates/devcontainer.json  default for repos without one (mcr devcontainers base:ubuntu, multi-arch)
@@ -467,8 +476,9 @@ At run time, inside the same folder:
 apps/<tool>/<version>/       Scoop area; code-server versions immutable (chattr +i)
 apps/<tool>/current          symlink to the active version
 bin/                         shims
-.portable-codespaces/        config, and secrets/{all, owners/<owner>, repos/<owner>/<repo>, <name>}
-                             (folder 0700, files 0600)
+.portable-codespaces/        config, secrets/{all, owners/<owner>, repos/<owner>/<repo>, <name>},
+                             github-app/{client_id, client_secret, refresh_token}
+                             (folders 0700, files 0600)
 data/workspaces/<name>/      checkouts; only this is bind-mounted, at /workspaces/<name>
 data/refs/                   mounted at /workspaces/refs in every container (NixOS sibling;
                              CONTAINER_REFS=0 turns it off); shared and writable by all
@@ -476,9 +486,10 @@ data/state/<name>/           port, mode, last-used, generated devcontainer.json,
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)
 data/volumes/<name>          the named volumes a codespace's devcontainer.json made (unlabelled)
-data/github/                 sign.sock and signing.pub (the broker's token.sock to come),
+data/github/                 sign.sock, token.sock and signing.pub,
                              mounted read-only at /mnt/github in every codespace
 data/ssh-agent/              never mounted: the SSH_KEY agent, source.sock, signing.pub, sign.log
+data/broker/                 never mounted: the broker's token cache, entitlements/, lock, log
 data/docker/                 isolated mode only: dind's data-root
 ```
 
@@ -512,6 +523,7 @@ details.
 | `git -C <dir>` in a folder without its own `.git` answers for the nearest repo above it, here the install | Check for `<dir>/.git` first: a `new` codespace otherwise took the install's origin, and its repo-scoped secrets (found 2026-12-14) |
 | **With BuildKit, a build's base image never enters Docker's image list**; it lives only in the build cache. With the legacy builder (Ubuntu's `docker.io` without buildx) it does | The only images a BuildKit host gets from us are `vsc-*`. `pulled-images` matters on legacy-builder hosts. The build cache is shared and left alone (found 2026-12-15) |
 | **Images and features install into `/opt`; the docker-in-docker feature mounts a tmpfs over `/tmp`, hiding anything mounted beneath it** (NixOS sibling) | Plumbing goes under `/mnt`, which no image or feature claims: `/mnt/code-server`, `/mnt/dotfiles`, `/mnt/github`. User-facing paths stay where Codespaces puts them (`/workspaces/refs`). Moved from `/opt` 2026-12-20; `up` still starts the editor from `/opt/code-server` in a container made before, and `update` reads either path |
+| **Ubuntu's `python3-minimal` has no `http` or `urllib.request`**; only the `python3` package does. A host (or this dev container) with only the minimal one passes a `command -v python3` check, and the broker then fails on import (found 2026-12-20) | `need_full_python` imports what the broker needs, in `setup` and before starting either service, and names `sudo apt-get install python3` |
 | A leading-dot name is invisible to globs | Refuse leading-dot names and `refs` |
 | `code-server` run from a code-server terminal hands its arguments to the running editor | Test with `env -u VSCODE_IPC_HOOK_CLI` |
 | The devcontainer CLI gives the container user the host user's uid (`updateRemoteUserUID`) | This is what lets the container read 0700 mounts and write the checkout. Its `updateUID.Dockerfile` **skips it when the uid is taken in the image, root's 0 included**, so as root on the host the editor (uid 1000) could not write anything the host made. Root is refused; any other mismatch is warned about after `up` (`check_uid`) (found 2026-12-14, on the user's DigitalOcean droplet) |
@@ -674,8 +686,11 @@ the design in §3 (dind, same-path mounts, `DOCKER_HOST`).
 ## 10. Working agreements
 
 - Run `shellcheck -x codespace $(ls lib/* | grep -v '\.py$') tests/*.sh`,
-  `python3 -m py_compile lib/*.py`, `tests/wrapper.sh`,
-  `tests/secrets.sh` and `tests/apt.sh` before every commit. All must come
+  `PYTHONPYCACHEPREFIX=$(mktemp -d) python3 -m py_compile lib/*.py tests/*.py`
+  (the prefix keeps `__pycache__` out of `lib/`, where the shellcheck glob would
+  meet it), `tests/wrapper.sh`,
+  `tests/secrets.sh`, `tests/apt.sh` and `tests/broker.sh` before every
+  commit. All must come
   out clean. A change to what the wrapper
   allows or refuses gets a case in `tests/wrapper.sh`.
 - **Test against real hosts**, as the siblings do. This container cannot run

@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Hand a codespace a GitHub token scoped to its own repository.
+
+Ported from the NixOS sibling's scripts/github-token-service
+(docs/GITHUB-APP.md §4.3). One request per connection on
+data/github/token.sock, which every codespace sees read-only at
+/mnt/github/token.sock: `codespace` runs this under
+
+    socat UNIX-LISTEN:<sock>,fork EXEC:'python3 -I github-token-service.py',nofork
+
+so each connection gets its own process with the socket itself as stdin and
+stdout (nofork: no socketpair in between, so the kernel's peer credentials
+name the real caller), as systemd's Accept=yes does on NixOS.
+
+    GET /token   the token, as plain text: what a git credential helper or
+                 a gh shim needs, readable with nothing but curl. With
+                 ?repo=owner/name, the token for that repository; without,
+                 the one for the codespace's own. Asked from the host itself,
+                 the account-wide token (for `up`'s clone of a private repo)
+    GET /whoami  which codespace and repositories this caller is entitled to,
+                 and the cached tokens' expiry; never a token itself
+    POST /revoke?container=<id>
+                 from the host only, never from a codespace: revoke that
+                 container's tokens at GitHub and forget them. `codespace`
+                 calls it when a container goes (`rm`, `rebuild`, `gc`)
+
+Who is asking is read from the kernel, never from the request: the
+connecting process's pidfd gives its PID, its cgroup names its Docker
+container, and the pidfd is checked again afterwards so a PID reused in
+between cannot be mistaken for the caller. What a container may have is the
+entitlement `codespace up` wrote for that container ID. Nothing in a request
+can widen it.
+
+One token per permission set, not one for everything: a scoped token carries
+one set of permissions for all its repositories, so the union would hand a
+repository asked for read-only the write access another one asked for. git's
+helper names the repository (credential.useHttpPath), so each push gets the
+token for its own. A repository you cannot push to gets read-only, as in
+Codespaces: checked against GitHub, since the entitlement only says what the
+devcontainer.json asked for.
+
+Configured by `codespace` through the environment:
+  CODESPACE_GITHUB_APP_DIR   .portable-codespaces/github-app/: client_id,
+                             client_secret, refresh_token
+  CODESPACE_BROKER_STATE     data/broker/: cached tokens, entitlements/, the
+                             lock; never mounted into a codespace
+  CODESPACE_TEST_GITHUB      tests/broker.sh only: a mock GitHub on
+                             127.0.0.1, used for both github.com and the API.
+                             Anything but loopback is refused, so a stray
+                             variable can never send a token elsewhere
+"""
+
+import base64
+import datetime
+import fcntl
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+APP = os.environ.get("CODESPACE_GITHUB_APP_DIR", "")
+STATE = os.environ.get("CODESPACE_BROKER_STATE", "")
+ENTITLEMENTS = os.path.join(STATE, "entitlements")
+# Python (3.14 included) has no name for it; the kernel (>= 6.5) does. 77 is
+# the asm-generic value, which x86_64 and arm64 both use.
+SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
+
+
+def github_urls():
+    """github.com and its API, or a loopback mock for tests/broker.sh."""
+    test = os.environ.get("CODESPACE_TEST_GITHUB", "")
+    if not test:
+        return "https://github.com", "https://api.github.com"
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", test):
+        raise SystemExit("CODESPACE_TEST_GITHUB must be http://127.0.0.1:<port>")
+    return test, test
+
+
+WEB, API = github_urls()
+# Refresh or re-scope this long before expiry, so a token handed out is never
+# about to lapse under a push.
+MARGIN = 300
+# How long a plan — which repositories you can push to, so which get write —
+# is trusted before GitHub is asked again. A rewritten entitlement (every `up`)
+# replans at once.
+PLAN_TTL = 8 * 3600
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.*-]+$")
+LOGIN_NEEDED = (
+    "this server's GitHub App login has lapsed, was revoked, or never happened.\n"
+    "On the server, run: ./codespace github-login\n"
+)
+
+
+class Refusal(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def respond(status, body):
+    reason = {200: "OK", 400: "Bad Request", 403: "Forbidden",
+              404: "Not Found", 502: "Bad Gateway",
+              503: "Unavailable"}.get(status, "Error")
+    if isinstance(body, str):
+        body = body.encode()
+    out = sys.stdout.buffer
+    out.write(f"HTTP/1.0 {status} {reason}\r\n".encode())
+    out.write(b"Content-Type: text/plain\r\nCache-Control: no-store\r\n")
+    out.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
+    out.write(body)
+    out.flush()
+
+
+def pidfd_pid(pidfd):
+    with open(f"/proc/self/fdinfo/{pidfd}") as f:
+        for line in f:
+            if line.startswith("Pid:"):
+                return int(line.split()[1])
+    return -1
+
+
+def caller_container():
+    """The full ID of the Docker container the connecting process is in, or
+    None for a process on the host itself.
+
+    The host means two things at once: no Docker container in the cgroup
+    (docker-<id>.scope under our slice, or docker/<id> with the cgroupfs
+    driver of the dev container), and the broker's own PID namespace. A
+    container that escaped its cgroup, which takes a privileged one, still
+    has its own PID namespace, so it is refused rather than mistaken for the
+    host and handed the account token."""
+    s = socket.socket(fileno=0)
+    try:
+        pidfd = s.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+    finally:
+        s.detach()
+    try:
+        pid = pidfd_pid(pidfd)
+        if pid <= 0:
+            raise Refusal(403, "the connecting process has already exited\n")
+        with open(f"/proc/{pid}/cgroup") as f:
+            m = re.search(r"docker[-/]([0-9a-f]{64})", f.read())
+        same_ns = False
+        if not m:
+            try:
+                theirs = os.readlink(f"/proc/{pid}/ns/pid")
+                same_ns = theirs == os.readlink("/proc/self/ns/pid")
+            except OSError:
+                pass
+        # The pidfd pins the process, not the number: if it has exited since,
+        # the PID read above may now belong to something else.
+        if pidfd_pid(pidfd) != pid:
+            raise Refusal(403, "the connecting process exited mid-request\n")
+    finally:
+        os.close(pidfd)
+    if m:
+        return m.group(1)
+    if not same_ns:
+        raise Refusal(403, "the caller is in no container, yet not on this host either\n")
+    return None
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_private(path, text):
+    """Replace a file by rename, after fsync, so it is never half-written —
+    for the refresh token that matters: the old one is dead once GitHub
+    has issued the new."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_secret(name):
+    try:
+        with open(os.path.join(APP, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def call(method, url, fields=None, body=None, auth=None, bearer=None):
+    headers = {"Accept": "application/json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    data = None
+    if fields is not None:
+        data = urllib.parse.urlencode(fields).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    if auth:
+        cred = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+        headers["Authorization"] = f"Basic {cred}"
+    elif bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+            return r.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {"message": e.reason}
+
+
+def post(url, **kw):
+    return call("POST", url, **kw)
+
+
+def account_token(client_id):
+    """The account-wide user access token, refreshed when near expiry.
+
+    Each refresh rotates the refresh token: the new one is persisted before
+    the access token is used, so a crash in between costs a refresh, never
+    the authorisation.
+    """
+    cache = os.path.join(STATE, "account.json")
+    c = read_json(cache)
+    if c and c.get("expires_at", 0) - time.time() > MARGIN:
+        return c["access_token"], c["expires_at"]
+
+    refresh = read_secret("refresh_token")
+    if not refresh:
+        raise Refusal(503, LOGIN_NEEDED)
+    fields = {"client_id": client_id, "grant_type": "refresh_token",
+              "refresh_token": refresh}
+    # Not needed for device-flow tokens (docs), but harmless when present.
+    secret = read_secret("client_secret")
+    if secret:
+        fields["client_secret"] = secret
+    status, r = post(f"{WEB}/login/oauth/access_token",
+                     fields=fields)
+    if "access_token" not in r:
+        err = r.get("error", "")
+        log(f"refresh failed: HTTP {status} {err}: {r.get('error_description', '')}")
+        if err in ("bad_refresh_token", "unauthorized_client",
+                   "incorrect_client_credentials"):
+            raise Refusal(503, LOGIN_NEEDED)
+        raise Refusal(502, f"GitHub refused the refresh: {err or status}\n")
+    if r.get("refresh_token"):
+        write_private(os.path.join(APP, "refresh_token"),
+                      r["refresh_token"] + "\n")
+    expires_at = int(time.time()) + int(r.get("expires_in", 28800))
+    write_private(cache, json.dumps({"access_token": r["access_token"],
+                                     "expires_at": expires_at}))
+    log(f"refreshed the account token; it expires {stamp(expires_at)}")
+    return r["access_token"], expires_at
+
+
+def parse_expiry(value, fallback):
+    if not value:
+        return fallback
+    try:
+        return int(datetime.datetime.fromisoformat(
+            value.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return fallback
+
+
+def stamp(t):
+    # With the offset: the host may keep UTC while codespaces take TIMEZONE,
+    # so a bare time read in a codespace looks hours off.
+    return datetime.datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M %z")
+
+
+def app_credentials():
+    client_id = read_secret("client_id")
+    secret = read_secret("client_secret")
+    if not client_id or not secret:
+        raise Refusal(503, "the GitHub App's client_id or client_secret is missing on this server "
+                      "(.portable-codespaces/github-app/, docs/GITHUB-APP.md §4.1)\n")
+    return client_id, secret
+
+
+def can_push(repo, access):
+    """True, False, or None when GitHub will not show the repository at all:
+    gone, or not reachable by both you and the app."""
+    status, r = call("GET", f"{API}/repos/{repo}",
+                     bearer=access)
+    if status != 200:
+        log(f"cannot see {repo}: HTTP {status} {r.get('message', '')}")
+        return None
+    return bool((r.get("permissions") or {}).get("push"))
+
+
+def plan(ent, access):
+    """The tokens this entitlement needs: its repositories grouped by owner
+    and effective permissions, each group one scoped token."""
+    groups = {}
+    for repo, perms in sorted((ent.get("repositories") or {}).items()):
+        if not REPO.match(repo) or not isinstance(perms, dict):
+            continue
+        owner, name = repo.split("/", 1)
+        if name != "*":
+            push = can_push(repo, access)
+            if push is None:
+                continue
+            if not push:
+                perms = {k: "read" for k in perms}
+        key = (owner.lower(), json.dumps(perms, sort_keys=True),
+               name == "*")
+        g = groups.setdefault(key, {"owner": owner, "permissions": perms,
+                                    "repositories": []})
+        if name == "*":
+            g["all"] = True
+        else:
+            g["repositories"].append(name)
+    return list(groups.values())
+
+
+def covers(group, repo):
+    owner, name = repo.split("/", 1)
+    if group["owner"].lower() != owner.lower():
+        return False
+    if group.get("all"):
+        return True
+    return name.lower() in (n.lower() for n in group["repositories"])
+
+
+def find(groups, repo):
+    """The group covering `repo` — one naming it before an owner/* one, which
+    may grant less than the repository's own entry asked for."""
+    named = [g for g in groups if not g.get("all") and covers(g, repo)]
+    wild = [g for g in groups if g.get("all") and covers(g, repo)]
+    return (named + wild + [None])[0]
+
+
+def pick(groups, ent, repo):
+    """The group a request is for: the named repository's, else the
+    codespace's own repository's, else the only one there is."""
+    if repo:
+        g = find(groups, repo)
+        if g:
+            return g
+        raise Refusal(403, f"{ent.get('codespace')} is not entitled to {repo}.\n"
+                      "Add it to customizations.codespaces.repositories in its "
+                      "devcontainer.json, then `./codespace up` it on the server to approve.\n")
+    src = ent.get("source") or ""
+    if src and find(groups, src):
+        return find(groups, src)
+    if len(groups) == 1:
+        return groups[0]
+    if not groups:
+        raise Refusal(404, f"{ent.get('codespace')} has no GitHub repository to scope a token to\n")
+    raise Refusal(404, f"{ent.get('codespace')} has several; ask with ?repo=owner/name\n")
+
+
+def scoped_token(cid, ent, ent_mtime, repo):
+    """A token for the group covering `repo`, cached until near expiry."""
+    cache = os.path.join(STATE, f"{cid}.json")
+    c = read_json(cache) or {}
+    now = time.time()
+    groups = c.get("groups")
+    planned = c.get("planned_at", 0)
+    if groups is None or planned < ent_mtime or now - planned > PLAN_TTL:
+        client_id, _ = app_credentials()
+        access, _ = account_token(client_id)
+        fresh = plan(ent, access)
+        # Keep tokens still good for a group that has not changed.
+        old = {json.dumps(_shape(g), sort_keys=True): g for g in groups or []}
+        for g in fresh:
+            prev = old.get(json.dumps(_shape(g), sort_keys=True))
+            if prev and prev.get("token"):
+                g["token"], g["expires_at"] = prev["token"], prev["expires_at"]
+        # Tokens for groups that are gone are revoked, not just forgotten.
+        kept = {g.get("token") for g in fresh}
+        revoke([g for g in groups or [] if g.get("token") not in kept])
+        groups = fresh
+        c = {"planned_at": now, "groups": groups}
+        write_private(cache, json.dumps(c))
+
+    g = pick(groups, ent, repo)
+    if g.get("token") and g.get("expires_at", 0) - now > MARGIN:
+        return g["token"]
+
+    client_id, secret = app_credentials()
+    access, account_expiry = account_token(client_id)
+    body = {"access_token": access, "target": g["owner"],
+            "permissions": g["permissions"]}
+    if not g.get("all"):
+        body["repositories"] = g["repositories"]
+    status, r = post(
+        f"{API}/applications/{client_id}/token/scoped",
+        body=body, auth=(client_id, secret))
+    if "token" not in r:
+        log(f"scoping failed for {ent.get('codespace')}: HTTP {status} {r.get('message', '')}")
+        raise Refusal(502, f"GitHub refused to scope a token: {r.get('message', status)}\n")
+    g["token"] = r["token"]
+    g["expires_at"] = parse_expiry(r.get("expires_at"), account_expiry)
+    write_private(cache, json.dumps(c))
+    log(f"token for {ent.get('codespace')} ({cid[:12]}): {describe(g)}, "
+        f"expires {stamp(g['expires_at'])}")
+    return g["token"]
+
+
+def _shape(g):
+    return {k: g.get(k) for k in ("owner", "permissions", "repositories", "all")}
+
+
+def describe(g):
+    names = "*" if g.get("all") else ",".join(g["repositories"])
+    return f"{g['owner']}/{{{names}}} {g['permissions']}"
+
+
+def revoke(groups):
+    """Revoke these tokens at GitHub. Best effort: each lapses within 8 hours
+    anyway, and a revocation that fails must not stop a container going."""
+    now = time.time()
+    tokens = [g["token"] for g in groups
+              if g.get("token") and g.get("expires_at", 0) > now]
+    if not tokens:
+        return 0
+    try:
+        client_id, secret = app_credentials()
+    except Refusal:
+        return 0
+    done = unknown = 0
+    for t in tokens:
+        status, r = call("DELETE",
+                         f"{API}/applications/{client_id}/token",
+                         body={"access_token": t}, auth=(client_id, secret))
+        if status == 204:
+            done += 1
+        elif status == 404:
+            # Already revoked or expired — or GitHub not knowing the token at
+            # all, which would mean revocation does nothing. Counted apart so
+            # the log can tell.
+            unknown += 1
+        else:
+            log(f"revoking a token failed: HTTP {status} {r.get('message', '')}")
+    if unknown:
+        log(f"{unknown} token(s) unknown to GitHub when revoked (404)")
+    return done + unknown
+
+
+def revoke_container(cid):
+    cache = os.path.join(STATE, f"{cid}.json")
+    c = read_json(cache) or {}
+    n = revoke(c.get("groups") or [])
+    try:
+        os.unlink(cache)
+    except FileNotFoundError:
+        pass
+    if n:
+        log(f"revoked {n} token(s) of container {cid[:12]}")
+    return n
+
+
+def read_request():
+    line = sys.stdin.buffer.readline(8192).decode("latin-1").split()
+    while True:
+        h = sys.stdin.buffer.readline(8192)
+        if not h or h in (b"\r\n", b"\n"):
+            break
+    return (line[0], line[1]) if len(line) >= 2 else (None, None)
+
+
+def main():
+    method, target = read_request()
+    target = urllib.parse.urlsplit(target or "")
+    path, query = target.path, urllib.parse.parse_qs(target.query)
+    route = (method, path)
+    if not APP or not STATE:
+        respond(500, "the token broker was started without its directories\n")
+        return
+    if route not in (("GET", "/token"), ("GET", "/whoami"), ("POST", "/revoke")):
+        respond(404, "GET /token[?repo=owner/name], GET /whoami, or POST /revoke\n")
+        return
+    try:
+        cid = caller_container()
+        # Only the host may revoke; a codespace would revoke its neighbours'.
+        if route == ("POST", "/revoke"):
+            if cid is not None:
+                raise Refusal(403, "revocation is for the host, not for a codespace\n")
+            ids = [i for i in query.get("container", [])
+                   if re.fullmatch(r"[0-9a-f]{64}", i)]
+            if not ids:
+                raise Refusal(400, "POST /revoke?container=<full container id>\n")
+            with open(os.path.join(STATE, "lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                n = sum(revoke_container(i) for i in ids)
+            respond(200, f"revoked {n}\n")
+            return
+        if cid is None:
+            # The host user is trusted, and owns the refresh token anyway; it
+            # must be this broker that answers it, since a second client
+            # refreshing on its own would rotate this one's refresh token out.
+            with open(os.path.join(STATE, "lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                client_id, _ = app_credentials()
+                token, expires = account_token(client_id)
+            if path == "/whoami":
+                respond(200, json.dumps({"caller": "this host",
+                                         "token": "account-wide",
+                                         "expires": stamp(expires)},
+                                        indent=2) + "\n")
+            else:
+                respond(200, token + "\n")
+            return
+        ent_path = os.path.join(ENTITLEMENTS, f"{cid}.json")
+        ent = read_json(ent_path)
+        if ent is None:
+            raise Refusal(403, "this codespace has no entitlement: on the server, run ./codespace up <name> "
+                          "(after ./codespace github-login)\n")
+        if path == "/whoami":
+            c = read_json(os.path.join(STATE, f"{cid}.json")) or {}
+            respond(200, json.dumps({
+                "codespace": ent.get("codespace"),
+                "container": cid[:12],
+                "source": ent.get("source") or None,
+                "repositories": ent.get("repositories") or {},
+                "tokens": [{"for": describe(g),
+                            "expires": stamp(g["expires_at"]) if g.get("token") else None}
+                           for g in c.get("groups") or []],
+            }, indent=2) + "\n")
+            return
+        repo = (query.get("repo") or [""])[0]
+        if repo and not REPO.match(repo):
+            raise Refusal(400, f"not a repository: {repo}\n")
+        # One at a time: two refreshes at once would each invalidate the
+        # other's refresh token, and lock this host out until a new login.
+        with open(os.path.join(STATE, "lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            token = scoped_token(cid, ent, os.stat(ent_path).st_mtime, repo)
+        respond(200, token + "\n")
+    except Refusal as r:
+        respond(r.status, r.message)
+
+
+# Imported by tests/broker.sh to test its parts against a mock GitHub.
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,9 @@ carries over, what changes on a plain Ubuntu host, and in what order it is
 built here.
 
 **Status (2026-12-20):** phase 1, signing on the host, is built (CLAUDE.md
-§3). Phases 2 to 4 are planned here, not built. Facts marked *checked* were
+§3). **Phase 2 is built** and run in the dev container against a strict
+mock GitHub (§6); a real login and a real scoped token are still to do.
+Phases 3 and 4 are planned here, not built. Facts marked *checked* were
 read from GitHub's documentation or the sibling's source, or verified on its
 VM; facts marked **verify** must be confirmed here, on a real Ubuntu host,
 and the design bends if they turn out false.
@@ -405,12 +407,33 @@ Each ships on its own and leaves the system working.
 1. **Signing on the host. Built** (2026-12-16; moved to `/mnt/github`
    2026-12-20). No codespace holds an agent. Verified in the dev container;
    on a real host, with "Verified" on GitHub, still to do.
-2. **App, login and broker on the host.** Register the app (you);
-   `github-login`, `--status`, `--logout`; the broker; `tests/broker.sh`.
-   Checked by hand with `curl --unix-socket` from a codespace: a scoped
-   token pushes to its repository and is refused by another, and from the
-   host the account token clones a private repository. Codespaces' tokens
-   are untouched.
+2. **App, login and broker on the host. Built 2026-12-20.** The app is
+   registered (the user). `github-login`, `--status`, `--logout`; the
+   broker; entitlements (the source repository, default permissions)
+   written by `up`, dropped with their tokens revoked by `rm`,
+   `uninstall`, and for gone containers (`rebuild`) at the next `up`;
+   `need_full_python` (Ubuntu's python3-minimal lacks `http`, found here).
+   Codespaces' own tokens are untouched.
+
+   *Run in the dev container* against `tests/mock-github.py`, with a real
+   codespace: `github-login` through the device flow (a pending poll, then
+   approval), the refresh token 0600 by rename; `--status`; from inside the
+   codespace a scoped token for its repository (the mock saw exactly that
+   repository and the default permissions), 403 for another repository,
+   403 for `/revoke`, `/whoami` naming the right container, `/mnt/github`
+   read-only; a plain container with the folder mounted and no entitlement
+   refused; `rebuild` revoked the old container's token and the new one got
+   its own; `rm` revoked; `--logout` revoked and forgot the login.
+   `tests/broker.sh` (24 cases) covers rotation, caching, grouping,
+   read-only, owner/*, replanning, revocation, a lapsed login, eight
+   concurrent requests making one refresh, no token in the log, and the
+   loopback-only test override.
+
+   *Still to do on a real host:* `github-login` with the real app; from a
+   codespace, `curl --unix-socket /mnt/github/token.sock http://host/token`
+   then `git ls-remote` and `git push --dry-run` with that token to its own
+   repository (accepted) and to another (403); and §4.2's question on how
+   many logins GitHub keeps alive per user.
 3. **Codespaces switch.** The token table (§4.5), the credential helper
    and gh shim asking the broker, `GITHUB_TOKEN` from the broker, the
    clients served from `/mnt/github`, `github_auth` in `status`. Only on
