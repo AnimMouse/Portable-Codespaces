@@ -200,7 +200,7 @@ cd ~ && rm -rf /root/portable-codespaces
 | `./codespace down --all` | stop every running codespace, e.g. before `sudo poweroff` (save your files first: whatever runs in a terminal is killed) |
 | `./codespace sync <name>` | push changed secrets or config into it |
 | `./codespace ssh-auth` | commit signing in every codespace, from an `ssh -A` session (again after a reboot or a new session) |
-| `./codespace shell <name>` | a terminal in it, from the server |
+| `./codespace shell <name>` | a terminal in it, from the server. `-- 'cd x && make'` runs one shell line; `-- cmd arg…` runs a command with its arguments as given |
 | `./codespace status [name]` | caps, disk, usage, editor health |
 | `./codespace rm <name> [--repo]` | remove it; `--repo` deletes the checkout and its volumes (`.persist`, Claude's state) too |
 

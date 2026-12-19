@@ -11,7 +11,8 @@
 #                                        repo|template|plain|auto|<path>
 #   codespace new <name>                 an empty workspace, no repo
 #   codespace list (ls)                  name, port, state, idle days, URL
-#   codespace shell <name> [-- cmd]      a terminal in the workspace
+#   codespace shell <name> [-- cmd]      a terminal in the workspace; after --, one
+#                                        argument is a shell line, several a command
 #   codespace down <name>|--all          stop it (or all); the container is kept
 #   codespace rebuild <name>             recreate the container, same port
 #   codespace rm <name> [--repo]         delete the container (and checkout)
@@ -1372,9 +1373,16 @@ cmd_shell() {
   if [ "${1:-}" = -- ]; then
     shift
     [ $# -gt 0 ] || die "nothing to run after --"
-    # One command line, run by a login shell, so it sees the same
-    # environment as a terminal does.
-    exec "${run[@]}" sh -lc "$*"
+    # Through a login shell either way, so it sees the same environment as
+    # a terminal does. One argument is a shell command line, as with ssh
+    # (`-- 'cd x && make'`); several are a command and its arguments, passed
+    # as they are, so `-- bash -c 'echo one; echo two'` keeps its quoting.
+    # Joining them into one string (as before 2026-12-20) lost it.
+    if [ $# -eq 1 ]; then
+      exec "${run[@]}" sh -lc "$1"
+    fi
+    # shellcheck disable=SC2016 # "$@" is for the shell in the container.
+    exec "${run[@]}" sh -lc 'exec "$@"' sh "$@"
   fi
   # bash if the image has it, sh otherwise.
   exec "${run[@]}" sh -c 'if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi'
