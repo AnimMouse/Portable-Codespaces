@@ -11,7 +11,7 @@ was verified, and what is open.
 | 1 — Foundation (host mode, caps, wrapper, lifecycle) | **Done.** Verified on real x86_64 and arm64 VMs. Pi and a production VPS still to run |
 | 2 — Identity (secrets, token, dotfiles, ssh-auth, sync) | **Done.** Verified by the user on their DigitalOcean droplet |
 | 3 — Cleanup and disposable hosts | `install-docker`, `update`, `uninstall` built; `backup`/`restore` and `gc` still to do |
-| GitHub App (from the NixOS sibling) | Agreed 2026-12-16. Step 1, **commit signing on the host, built**; step 2, the token broker, **next**; step 3, parity (extra repos, read-only, revocation) |
+| GitHub App (from the NixOS sibling) | Designed in `docs/GITHUB-APP.md` (2026-12-20). Phase 1, **commit signing on the host, built**; phase 2, app, `github-login` and the broker, **next** (needs the app registered); phases 3 and 4, codespaces switch, then parity |
 | Isolated mode | Deferred until there is a use case (CLAUDE.md §9) |
 
 Checks before every commit (CLAUDE.md §10): `shellcheck -x codespace
@@ -137,6 +137,12 @@ before".
   - forwarding stays the way to give a key, but to the host's signing
     service, never into codespaces; a serverless (Cloudflare Worker) signer
     was considered and dropped.
+- **2026-12-20:**
+  - stay on Ubuntu (Debian and a NixOS cloud host left for later);
+  - container plumbing moves to `/mnt`, with one `/mnt/github` folder;
+  - the GitHub App: a new app, opt-in per host (production on PATs), the
+    token-table placement, `backup` carries the refresh token
+    (`docs/GITHUB-APP.md`).
 
 ## The user's dotfiles
 

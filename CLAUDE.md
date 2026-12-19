@@ -206,13 +206,12 @@ Carried over from the NixOS sibling §8:
   into the checkout.
 - **The GitHub App broker from the NixOS sibling is planned** (the user,
   2026-12-16, tired of a PAT per codespace; this lifts the old non-goal).
-  Not built yet. The port: its broker and `github-app-login` largely as they
-  are, run as a host process the CLI starts (`socat … fork EXEC:…,nofork`,
-  like the signing service) instead of a systemd socket unit, with its socket
-  directory under `data/`. Each host logs in on its own and never shares
-  the refresh token, since each refresh rotates it. An org's repositories
-  need the app installed on that org; otherwise a PAT stays the fallback.
-  Where it slots into the token table is to be decided when it is built.
+  **`docs/GITHUB-APP.md` is the design** (2026-12-20): a new app, opt-in per
+  host through `codespace github-login` (production hosts stay on PATs);
+  the broker on `/mnt/github/token.sock`, run like the signing service; the
+  app between the secrets' tokens and the host's environment in the token
+  table, so a token in the secrets keeps a codespace on its PAT; `backup`
+  carries the refresh token. Not built yet.
 - **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
   signing, the credential helper and `init.defaultBranch main` are all set at
   system level by `lib/container-setup`, so a user's dotfiles can still
