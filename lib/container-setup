@@ -149,10 +149,14 @@ if [ "${SIGNING:-0}" = 1 ]; then
   git config --system gpg.format ssh
   git config --system user.signingkey /mnt/github/signing.pub
   git config --system gpg.ssh.program /usr/local/bin/git-sign-codespace
+  # Verification: who may sign as whom (`git log --show-signature`, `git
+  # verify-commit`), written by the host from the key and GIT_EMAIL.
+  git config --system gpg.ssh.allowedSignersFile /mnt/github/allowed_signers
   git config --system commit.gpgsign true
   git config --system tag.gpgsign true
 else
-  for k in gpg.format user.signingkey gpg.ssh.program commit.gpgsign tag.gpgsign; do
+  for k in gpg.format user.signingkey gpg.ssh.program gpg.ssh.allowedSignersFile \
+           commit.gpgsign tag.gpgsign; do
     git config --system --unset-all "$k" 2>/dev/null || true
   done
 fi

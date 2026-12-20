@@ -757,6 +757,8 @@ stage_identity() {
     auto) [ ! -s "$SHARED_AGENT/signing.pub" ] || signing=1 ;;
   esac
   sput "$name" signing "$signing"
+  # GIT_EMAIL may have changed in the config since ssh-auth.
+  write_allowed_signers
   sput "$name" github_auth "$GITHUB_AUTH"
   resolve_apt_mirror
   {
@@ -1694,6 +1696,24 @@ start_sign_service() {
     "$SHARED_AGENT/sign.log" git-sign-service.py "CODESPACE_SIGN_STATE=$SHARED_AGENT"
 }
 
+# So `git log --show-signature` can verify inside codespaces: one line for
+# the key ssh-auth chose, with GIT_EMAIL as the principal, which is the
+# committer email git checks a signature against. Rewritten from the key
+# every time rather than appended to, so it cannot grow or go stale (the
+# NixOS sibling's git-allowed-signers). Codespaces see it read-only at
+# /mnt/github/allowed_signers.
+write_allowed_signers() {
+  local f="$GITHUB_DIR/allowed_signers"
+  if [ ! -s "$SHARED_AGENT/signing.pub" ] || [ -z "${GIT_EMAIL:-}" ]; then
+    rm -f "$f"
+    return 0
+  fi
+  mkdir -p "$GITHUB_DIR"; chmod 700 "$GITHUB_DIR"
+  printf '%s namespaces="git" %s\n' "$GIT_EMAIL" "$(cut -d' ' -f1,2 "$SHARED_AGENT/signing.pub")" > "$f.new"
+  chmod 644 "$f.new"
+  mv "$f.new" "$f"
+}
+
 # Can the service sign right now: an agent that holds the chosen key?
 signing_ready() {
   [ -s "$SHARED_AGENT/signing.pub" ] || return 1
@@ -1777,6 +1797,9 @@ cmd_ssh_auth() {
   printf '%s\n' "$AGENT_PUB" > "$GITHUB_DIR/signing.pub.new"
   chmod 644 "$GITHUB_DIR/signing.pub.new"
   mv "$GITHUB_DIR/signing.pub.new" "$GITHUB_DIR/signing.pub"
+  write_allowed_signers
+  [ -n "${GIT_EMAIL:-}" ] \
+    || note "no GIT_EMAIL in the config, so git inside cannot verify signatures (git log --show-signature); commits are still signed"
   stop_old_relays
   start_sign_service
   signing_ready || die "the agent does not hold the key that should sign"

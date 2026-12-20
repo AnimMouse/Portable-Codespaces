@@ -56,6 +56,9 @@ before".
   https inside codespaces.
 - `COMMIT_SIGNING=auto|require|off`, with a clear "run ssh-auth" error from
   `lib/git-sign-codespace`.
+- Signatures verify inside (`git log --show-signature`) through
+  `/mnt/github/allowed_signers`, from the key and `GIT_EMAIL` (2026-12-20,
+  run in the dev container; needs a `sync` or `up` in existing codespaces).
 - The environment sets identity, signing, auth and `init.defaultBranch
   main` at system level. Dotfiles are optional and for preferences only.
 

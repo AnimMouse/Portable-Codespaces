@@ -185,7 +185,11 @@ Carried over from the NixOS sibling §8:
   then needs no rebuild (the user, 2026-12-20); the socket works
   because the container user has the host user's uid (§8). `up` and
   `ssh-auth` start the service (setsid, gone at reboot, as nothing of ours
-  starts at boot); `uninstall` stops it.
+  starts at boot); `uninstall` stops it. Verification inside works through
+  `data/github/allowed_signers` (`GIT_EMAIL namespaces="git" <key>`, the
+  NixOS sibling's), rewritten from the key by `ssh-auth`, `up` and `sync`,
+  and set as `gpg.ssh.allowedSignersFile` with signing (2026-12-20). No
+  `GIT_EMAIL`, no file: commits are signed but cannot be verified inside.
 - `codespace ssh-auth` (no name: it serves every codespace, running or not
   yet made) chooses the agent the service signs with (both ways, the
   user's choice 2026-12-14), as the symlink `data/ssh-agent/source.sock`
@@ -511,7 +515,7 @@ data/state/<name>/           port, mode, last-used, generated devcontainer.json,
 data/state/                  preexisting-images, docker-installed-by-us, pulled-images
 data/dotfiles/<name>/        per-codespace dotfiles snapshot (no shared writable copy)
 data/volumes/<name>          the named volumes a codespace's devcontainer.json made (unlabelled)
-data/github/                 sign.sock, token.sock and signing.pub,
+data/github/                 sign.sock, token.sock, signing.pub and allowed_signers,
                              mounted read-only at /mnt/github in every codespace
 data/ssh-agent/              never mounted: the SSH_KEY agent, source.sock, signing.pub, sign.log
 data/broker/                 never mounted: the broker's token cache, entitlements/, lock, log

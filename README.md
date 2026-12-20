@@ -185,6 +185,9 @@ cd ~ && rm -rf /root/portable-codespaces
    until the server reboots. On a shared production server, prefer
    forwarding: root there could read the key file and the agent's memory.
 
+   `git log --show-signature` inside verifies them against your key, when
+   `GIT_EMAIL` is set in the config: it must be the email you commit with.
+
    With `COMMIT_SIGNING=require` in the config, commits in a codespace fail
    until you do, saying so, instead of quietly going unsigned. A codespace
    made before 2026-12-16 needs `./codespace rebuild <name>` once to sign
