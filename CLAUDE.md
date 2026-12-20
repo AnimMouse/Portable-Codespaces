@@ -234,7 +234,13 @@ Carried over from the NixOS sibling §8:
   /token?for=`, host only), so the clone and the lifecycle commands get a
   scoped token as they would a PAT; the sibling has no token there.
   `sync` switches a codespace between app and PAT mode and revokes what it
-  no longer uses; `github-login` switches running codespaces over.
+  no longer uses; `github-login` switches running codespaces over. **Phase
+  4 built 2026-12-20**: `customizations.codespaces.repositories`, read from
+  the configuration `up` already reads, normalised and clamped to the app's
+  permissions, same owner only, and asked about at `up` before the build
+  (no terminal, not granted); approvals in
+  `data/state/<name>/repositories.approved`, out of the codespace's reach.
+  `gc`, when built, must drop entitlements as `rm` does.
 - **The environment owns git, not dotfiles** (the user, 2026-12-15): identity,
   signing, the credential helper and `init.defaultBranch main` are all set at
   system level by `lib/container-setup`, so a user's dotfiles can still
@@ -477,6 +483,7 @@ lib/                         docker-wrapper, credential helper, in-container set
                              git-sign-service.py (the host's commit signer) and
                              github-token-service.py (the token broker), Python 3 stdlib
 tests/                       broker.sh (the token broker against mock-github.py, a strict mock),
+                             repos.sh (customizations.codespaces.repositories, approval),
                              wrapper.sh (the wrapper's allow/refuse policy), secrets.sh (merging,
                              the token table), apt.sh (mirror detection); none needs Docker
 manifest                     tool → version, url + sha256 for amd64 and arm64
@@ -708,8 +715,8 @@ the design in §3 (dind, same-path mounts, `DOCKER_HOST`).
   `PYTHONPYCACHEPREFIX=$(mktemp -d) python3 -m py_compile lib/*.py tests/*.py`
   (the prefix keeps `__pycache__` out of `lib/`, where the shellcheck glob would
   meet it), `tests/wrapper.sh`,
-  `tests/secrets.sh`, `tests/apt.sh` and `tests/broker.sh` before every
-  commit. All must come
+  `tests/secrets.sh`, `tests/apt.sh`, `tests/broker.sh` and `tests/repos.sh`
+  before every commit. All must come
   out clean. A change to what the wrapper
   allows or refuses gets a case in `tests/wrapper.sh`.
 - **Test against real hosts**, as the siblings do. This container cannot run

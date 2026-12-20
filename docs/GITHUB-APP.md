@@ -9,9 +9,10 @@ carries over, what changes on a plain Ubuntu host, and in what order it is
 built here.
 
 **Status (2026-12-20):** phase 1, signing on the host, is built (CLAUDE.md
-§3). **Phases 2 and 3 are built**, run in the dev container against a
-strict mock GitHub (§6); the user checked phase 2's login and broker on
-their server. Phase 4 is planned here, not built. Facts marked *checked* were
+§3). **Phases 2 to 4 are built**, run in the dev container against a
+strict mock GitHub (§6). The user checked phase 2's login and broker and
+phase 3's `gh auth status` and `git pull` on their server; phase 4 on a
+real host is still to do. Facts marked *checked* were
 read from GitHub's documentation or the sibling's source, or verified on its
 VM; facts marked **verify** must be confirmed here, on a real Ubuntu host,
 and the design bends if they turn out false.
@@ -469,9 +470,30 @@ Each ships on its own and leaves the system working.
    on the app; a private repository cloned by `up` with the pre-create
    token; a private dotfiles repository with the account token; a
    codespace past 8 hours.
-4. **Parity.** Extra repositories with approval, one token per permission
-   set, read-only where you cannot push, revocation on `rm`, `rebuild`,
-   `gc` and `uninstall`.
+4. **Parity. Built 2026-12-20.** Extra repositories with approval
+   (`approve_repositories`, asked before the image build), one token per
+   permission set, read-only where you cannot push, revocation on `rm`,
+   `rebuild` and `uninstall`; `gc` does not exist yet and must drop
+   entitlements as `rm` does when it is built. `sync` applies existing
+   approvals and never asks.
+
+   *Run in the dev container* against the mock: a request for a
+   repository you can only read (`write-all`), the codespace's own
+   (`actions: write`) and another owner's. The other owner was dropped
+   with a note; without a terminal nothing was granted and `up` said how
+   to approve; from a terminal (`script`) one `y` granted both, and the
+   next `up` did not ask again. Inside, git got a write token for its own
+   repository with `actions=write` added to the defaults, a separate
+   read-only token for the read-only repository, and the saved token plus
+   the broker's reason for an unlisted one. Removing a request from the
+   config dropped its approval, and the replan revoked its token.
+   `tests/repos.sh` (12 cases) covers normalising, clamping, the dropped
+   cases, approval without a terminal, widened requests and the
+   entitlement.
+
+   *Still to do on a real host:* an extra repository pushed to; a
+   repository you can only read refused a push (needs an organisation
+   repository with read access); `/token/scoped` with an `owner/*` group.
 
 Docs with each: README (registering the app, `github-login`, the PAT
 fallback), `config.example`, CLAUDE.md §3 and §8, HANDOFF.

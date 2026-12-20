@@ -210,9 +210,25 @@ Instead of a PAT per codespace, a GitHub App you register once gives each
 codespace a token that reaches only its own repository, as in GitHub
 Codespaces: git, `gh` and `GITHUB_TOKEN` inside all use it, refreshed as
 needed. Optional, per server: a server where you never log in keeps using
-PATs. [docs/GITHUB-APP.md](docs/GITHUB-APP.md) has the design; extra
-repositories through `customizations.codespaces.repositories` are still
-to come.
+PATs. [docs/GITHUB-APP.md](docs/GITHUB-APP.md) has the design.
+
+A codespace that needs other repositories of the same owner asks for them
+as in Codespaces, and `up` asks you before granting (from a terminal; `sync`
+never asks):
+
+```jsonc
+"customizations": {
+  "codespaces": {
+    "repositories": {
+      "you/other-repo": { "permissions": { "contents": "write" } },
+      "you/lib":        { "permissions": "read-all" }
+    }
+  }
+}
+```
+
+Where you can only read a repository, its token only reads, whatever is
+asked.
 
 1. Register the app on GitHub with the settings in
    [docs/GITHUB-APP.md §4.1](docs/GITHUB-APP.md#41-the-app-by-hand-in-the-github-web-ui),

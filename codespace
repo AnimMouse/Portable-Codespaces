@@ -1202,6 +1202,14 @@ bring_up() {
   # .portable-codespaces/ secrets included. The wrapper refuses that mount;
   # this keeps it from being asked for.
   stage_identity "$name"
+  # Extra repositories, asked about before the build, not after it. Only
+  # with the app: a PAT reaches what it reaches. The pre-create token stays
+  # the source repository's; the container's entitlement carries the rest.
+  if [ "$GITHUB_AUTH" = app ]; then
+    approve_repositories "$name"
+  else
+    rm -f "$STATE/$name/repositories.approved"
+  fi
   fetch_dotfiles "$name" "$STAGE/merged"
   # /workspaces/refs, as in the NixOS sibling: reference checkouts that every
   # codespace shares, since only /workspaces/<name> is otherwise kept (in real
@@ -1813,6 +1821,10 @@ BROKER="$DATA/broker"
 # token was probed to carry (the NixOS sibling, 2026-10-29). Write on code,
 # PRs, issues and workflow files, read on the rest Codespaces can grant.
 SOURCE_PERMISSIONS='{"contents":"write","metadata":"read","pull_requests":"write","issues":"write","workflows":"write","actions":"read","checks":"read","deployments":"read","discussions":"read","pages":"read","statuses":"read"}'
+# The app's own permissions (docs/GITHUB-APP.md §4.1), the ceiling of any
+# request: GitHub refuses a whole scoped token that asks for more. Raise it
+# only after the app has the permission and its installation accepted it.
+APP_PERMISSIONS='{"contents":"write","pull_requests":"write","issues":"write","workflows":"write","actions":"write","checks":"write","deployments":"write","discussions":"write","pages":"write","statuses":"write","packages":"read","metadata":"read"}'
 
 # github.com and its API; tests may point both at a loopback mock, never
 # anywhere else (the broker checks the same).
@@ -1883,13 +1895,103 @@ prune_entitlements() {
 # container's full ID, or name-<codespace> for the one written before the
 # container exists. Written by rename.
 put_entitlement() {
-  local key=$1 name=$2 repo=$3 tmp
+  local key=$1 name=$2 repo=$3 tmp approved
+  approved=$(jq -c . "$STATE/$name/repositories.approved" 2>/dev/null || echo '{}')
   start_broker
   tmp=$(mktemp "$BROKER/entitlements/.XXXXXX")
-  jq -n --arg n "$name" --arg r "$repo" --argjson d "$SOURCE_PERMISSIONS" \
-    '{codespace: $n, source: $r, repositories: {($r): $d}}' > "$tmp"
+  # The source repository's own entry adds to its defaults, never takes
+  # away; one key per repository, the source under its own spelling.
+  jq -n --arg n "$name" --arg r "$repo" --argjson x "$approved" \
+    --argjson d "$SOURCE_PERMISSIONS" '
+    def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end;
+    def widest($a; $b): reduce ($b | to_entries[]) as $e ($a;
+      if (.[$e.key] // "" | rank) < ($e.value | rank) then .[$e.key] = $e.value else . end);
+    {codespace: $n, source: $r,
+     repositories: ($x + {($r): widest($d; ($x | to_entries
+                     | map(select(.key | ascii_downcase == ($r | ascii_downcase))) | .[0].value // {}))}
+       | with_entries(select(.key == $r or (.key | ascii_downcase) != ($r | ascii_downcase))))}' > "$tmp"
   chmod 600 "$tmp"
   mv "$tmp" "$BROKER/entitlements/$key.json"
+}
+
+# customizations.codespaces.repositories from the configuration `up` read
+# (CONFIG_JSON, so JSONC and --config are handled as `up` handles them),
+# normalised as Codespaces reads it: "read-all", "write-all" or a map of
+# permissions, then clamped to the app's, with metadata always read. Only
+# repositories of the codespace's own owner, as Codespaces requires and
+# /token/scoped's single target suits. Ported from the NixOS sibling.
+# Echoes the result as JSON; what was dropped goes to stderr.
+requested_repositories() {
+  local source=$1 out
+  out=$(jq -c --argjson cap "$APP_PERMISSIONS" --arg src "$source" '
+    def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end;
+    (.configuration.customizations.codespaces.repositories // {}) as $req
+    | (($src | split("/")[0]) // "" | ascii_downcase) as $owner
+    | reduce ($req | to_entries[]) as $e ({granted: {}, dropped: []};
+        ($e.value.permissions // null) as $p
+        | if ($e.key | test("^[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+|\\*)$") | not) then
+            .dropped += ["\($e.key): not owner/name or owner/*"]
+          elif $src == "" then
+            .dropped += ["\($e.key): this codespace has no GitHub repository of its own"]
+          elif ($e.key | split("/")[0] | ascii_downcase) != $owner then
+            .dropped += ["\($e.key): not owned by \($src | split("/")[0]), as Codespaces also requires"]
+          else
+            (if $p == "read-all" then $cap | map_values("read")
+             elif $p == "write-all" then $cap
+             elif ($p | type) == "object" then
+               $p | with_entries(select(.value == "read" or .value == "write"))
+             else null end) as $want
+            | if $want == null then
+                .dropped += ["\($e.key): permissions must be read-all, write-all or a map"]
+              else
+                .dropped += [$want | keys[] | select($cap[.] == null)
+                             | "\($e.key): \(.), which the app does not have"]
+                | .granted[$e.key] = ({metadata: "read"} + ($want
+                    | with_entries(select($cap[.key] != null)
+                        | if (.value | rank) > ($cap[.key] | rank) then .value = $cap[.key] else . end)))
+              end
+          end)' <<< "${CONFIG_JSON:-{\}}") \
+    || { note "could not read customizations.codespaces.repositories; asking for none"; echo '{}'; return 0; }
+  jq -r '.dropped[] | "ignoring \(.)"' <<< "$out" | while IFS= read -r line; do note "$line"; done
+  jq -c '.granted' <<< "$out"
+}
+
+# Which of the requested repositories this codespace gets. The codespace can
+# edit its own devcontainer.json (it is in the checkout), so a request is not
+# a grant: anything not approved before is shown and asked about, as
+# Codespaces asks when it creates a codespace. With no terminal to ask at,
+# it is left out and `up` says so. Approvals live in
+# data/state/<name>/repositories.approved, out of the codespace's reach,
+# replaced by what is granted each time, so a repository dropped from the
+# config must be approved again to come back.
+approve_repositories() {
+  local name=$1 requested file="$STATE/$1/repositories.approved"
+  local approved new granted ans
+  requested=$(requested_repositories "$(codespace_repo_key "$name")")
+  approved=$(jq -c . "$file" 2>/dev/null || echo '{}')
+  new=$(jq -cn --argjson r "$requested" --argjson a "$approved" \
+    '$r | with_entries(select($a[.key] != .value))')
+  granted=$(jq -cn --argjson r "$requested" --argjson a "$approved" \
+    '$r | with_entries(select($a[.key] == .value))')
+  if [ "$new" != '{}' ]; then
+    note "$name's devcontainer.json asks for GitHub access beyond its defaults:"
+    jq -r 'to_entries[] | "      \(.key): \(.value | to_entries | map("\(.key) \(.value)") | join(", "))"' \
+      <<< "$new" >&2
+    if [ -t 0 ] && [ -t 2 ]; then
+      read -r -p "    Grant these? [y/N] " ans
+      case "$ans" in
+        y|Y|yes) granted=$requested ;;
+        *) note "not granted; codespace up $name again to be asked again" ;;
+      esac
+    else
+      note "not granted: no terminal to ask at. Run codespace up $name from a shell to approve"
+    fi
+  fi
+  if [ "$granted" = '{}' ]; then
+    rm -f "$file"
+  elif [ "$granted" != "$approved" ]; then
+    printf '%s\n' "$granted" > "$file.new" && mv "$file.new" "$file"
+  fi
 }
 
 # A token for the codespace's own repository, minted on the host before its
