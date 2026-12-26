@@ -415,9 +415,10 @@ the CLI's environment for that one git command, as today.
 
 Each ships on its own and leaves the system working.
 
-1. **Signing on the host. Built** (2026-12-16; moved to `/mnt/github`
-   2026-12-20). No codespace holds an agent. Verified in the dev container;
-   on a real host, with "Verified" on GitHub, still to do.
+1. **Signing on the host. Done** (built 2026-12-16; moved to `/mnt/github`
+   2026-12-20). No codespace holds an agent. Verified in the dev container,
+   then by the user on their server in both modes, a forwarded agent and
+   `SSH_KEY` (2026-12-26).
 2. **App, login and broker on the host. Built 2026-12-20.** The app is
    registered (the user). `github-login`, `--status`, `--logout`; the
    broker; entitlements (the source repository, default permissions)

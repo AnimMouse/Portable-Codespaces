@@ -644,6 +644,10 @@ over `ssh -A`, with signed commits. **Phase 2 is done.** The signing issue
 found there came from the user's dotfiles, not from here (§3, "The
 environment owns git").
 
+**Signing on the host, verified by the user on their server (2026-12-26):**
+the signing service of §3, which replaced the relayed agent, signs in both
+modes, a forwarded agent from Windows and `SSH_KEY`. **Done.**
+
 ### `--config` and the template (2026-12-14)
 
 Run in the dev container: the template brings up this repo despite its own
